@@ -339,6 +339,64 @@ data: [DONE]
     assert resp.tool_calls[0].arguments == "{\"file_path\":\"a.txt\"}"
 }
 
+test "openai request serializes assistant tool-call message with reasoning_details unchanged" {
+    let rd = r#"[{"type":"reasoning.encrypted","data":"AQIDBA==","format":"google-gemini-v1","index":0}]"#
+    let msgs = [
+        ChatMessage { role: "user", content: "Read fleet.py" },
+        ChatMessage {
+            role: "assistant",
+            content: "",
+            tool_calls: [ToolCall { id: "call_1", name: "read_file", arguments: "{\"file_path\":\"fleet.py\"}" }],
+            reasoning_details: rd.clone(),
+        },
+        ChatMessage { role: "tool", content: "ok", tool_call_id: "call_1" },
+    ]
+    let req = build_openai_request_json("google/gemini-3.5-flash-lite", "sys", msgs, "[]", false)
+    assert req.contains("\"reasoning_details\":$rd")
+    assert req.contains("\"tool_calls\":[{\"id\":\"call_1\"")
+}
+
+test "openai non-streaming and sse capture reasoning_details and surface finish_reason error" {
+    let rd = r#"[{"type":"reasoning.encrypted","data":"Cg==","format":"google-gemini-v1","index":0}]"#
+    let body = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}],\"reasoning_details\":$rd}}]}"
+    let resp = parse_openai_response(body)
+    assert resp.error is .None
+    assert resp.reasoning_details == rd
+    assert resp.tool_calls.len() == 1
+
+    let err_body = r#"{"choices":[{"finish_reason":"error","native_finish_reason":"MALFORMED_RESPONSE","message":{"role":"assistant","content":""}}]}"#
+    let eresp = parse_openai_response(err_body)
+    assert eresp.stop_reason == "error"
+    assert eresp.error is .Some(m) && m.contains("finish_reason=error") && m.contains("MALFORMED_RESPONSE")
+
+    // Streaming: whole encrypted detail preserved + split text detail merged
+    let sse = """
+data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"step 1 ","format":"google-gemini-v1","index":0}]},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"step 2","format":"google-gemini-v1","index":0}]},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"AQID","format":"google-gemini-v1","index":1,"id":"rs_1"}],"tool_calls":[{"index":0,"id":"c2","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+"""
+    let sresp = parse_openai_sse(sse)
+    assert sresp.error is .None
+    assert sresp.reasoning_details.contains("\"text\":\"step 1 step 2\"")
+    assert sresp.reasoning_details.contains("\"type\":\"reasoning.encrypted\",\"data\":\"AQID\",\"format\":\"google-gemini-v1\",\"index\":1,\"id\":\"rs_1\"")
+    assert sresp.tool_calls.len() == 1
+
+    // Streaming finish_reason=error surfaced
+    let err_sse = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\ndata: [DONE]\n"
+    let esresp = parse_openai_sse(err_sse)
+    assert esresp.stop_reason == "error"
+    assert esresp.error is .Some(m) && m.contains("finish_reason=error") && m.contains("MALFORMED_RESPONSE")
+
+    // Mid-stream top-level error object surfaced
+    let mid_err_sse = "data: {\"error\":{\"message\":\"Provider returned error\",\"code\":502}}\n"
+    let msresp = parse_openai_sse(mid_err_sse)
+    assert msresp.error is .Some(m) && m.contains("Provider returned error")
+}
+
 test "anthropic non-streaming and sse responses parse cleanly" {
     let body = """
 {
@@ -504,7 +562,12 @@ test "procedural emblem produces valid PNG, SVG, Kitty sequence, and scene plan"
     assert kseq.starts_with("\x1b_Ga=T,f=100,r=6")
 
     let hb = render_halfblock_banner_frame(0.5, 1.0, 1.0)
-    assert hb.contains("▀") && hb.contains("██████")
+    assert hb.contains("▀") && hb.contains("█") && hb.contains("◈")
+    // Cloaked Prism Agent glowing cyan eye pixels: upper (86, 236, 255), lower (72, 224, 252)
+    assert hb.contains("48;2;86;236;255m") && hb.contains("38;2;72;224;252m")
+
+    let plain = render_settled_banner(false)
+    assert plain.contains("◈") && plain.contains("██████") && !plain.contains("\x1b[")
 
     let plan = build_scene_plan_json(10, 30)
     assert plan.contains("\"version\": 1")

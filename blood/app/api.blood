@@ -11,6 +11,7 @@ pub struct ChatMessage {
     pub content: str
     pub tool_call_id: str = ""
     pub tool_calls: Vec<ToolCall> = []
+    pub reasoning_details: str = ""
 }
 
 pub struct Usage {
@@ -21,6 +22,7 @@ pub struct Usage {
 pub struct ApiResponse {
     pub text: str = ""
     pub tool_calls: Vec<ToolCall> = []
+    pub reasoning_details: str = ""
     pub usage: Usage = Usage {}
     pub stop_reason: str = ""
     pub error: Option<str> = .None
@@ -75,9 +77,17 @@ pub fn build_openai_request_json(
                 b.push_str("}}")
             }
             b.push_str("]")
+            if !m.reasoning_details.is_empty() {
+                b.push_str(",\"reasoning_details\":")
+                b.push_str(m.reasoning_details)
+            }
         } else {
             b.push_str(",\"content\":")
             std.json.push_str(mut b, m.content)
+            if m.role == "assistant" && !m.reasoning_details.is_empty() {
+                b.push_str(",\"reasoning_details\":")
+                b.push_str(m.reasoning_details)
+            }
         }
         b.push_str("}")
     }
@@ -155,12 +165,199 @@ pub fn build_anthropic_request_json(
     b.to_str() catch { std.Malformed { .. } => "{}" }
 }
 
+priv fn extract_raw_json_array(cur: std.json.Cursor, field: str) -> str {
+    if (cur.opt_field(field) catch { std.json.Bad { .. } => .None }) is .Some(v) {
+        let raw = v.raw() catch { std.json.Bad { .. } => return "" }
+        let s = std.text.from_utf8_lossy(raw).trim()
+        if s.starts_with("[") && s != "[]" {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn is_json_str_field(cur: std.json.Cursor, field: str) -> bool {
+    if (cur.opt_field(field) catch { std.json.Bad { .. } => .None }) is .Some(v) {
+        let raw = v.raw() catch { std.json.Bad { .. } => return false }
+        let s = std.text.from_utf8_lossy(raw).trim()
+        return s.starts_with("\"")
+    }
+    false
+}
+
+priv fn has_json_field_non_null(cur: std.json.Cursor, field: str) -> bool {
+    if (cur.opt_field(field) catch { std.json.Bad { .. } => .None }) is .Some(v) {
+        let raw = v.raw() catch { std.json.Bad { .. } => return false }
+        let s = std.text.from_utf8_lossy(raw).trim()
+        return !s.is_empty() && s != "null"
+    }
+    false
+}
+
+priv fn extract_error_msg(err_c: std.json.Cursor, fallback: str) -> str {
+    let raw_bytes = err_c.raw() catch { std.json.Bad { .. } => return fallback.clone() }
+    let raw_s = std.text.from_utf8_lossy(raw_bytes).trim()
+    if raw_s.is_empty() || raw_s == "null" { return "" }
+    if raw_s.starts_with("{") {
+        let msg = err_c.str_or("message", "") catch { std.json.Bad { .. } => "" }
+        if !msg.is_empty() { return msg }
+        return fallback.clone()
+    }
+    raw_s
+}
+
+priv struct RdAccum {
+    raw: str
+    merged: bool = false
+    has_index: bool = false
+    index: u64 = 0
+    rd_type: str = ""
+    has_id: bool = false
+    id: str = ""
+    has_format: bool = false
+    format: str = ""
+    has_text: bool = false
+    text: str = ""
+    has_data: bool = false
+    data: str = ""
+    has_summary: bool = false
+    summary: str = ""
+    has_signature: bool = false
+    signature: str = ""
+}
+
+priv fn push_reasoning_detail_chunk(mut items: Vec<RdAccum>, elem: std.json.Cursor) {
+    let raw_bytes = elem.raw() catch { std.json.Bad { .. } => return }
+    let raw_s = std.text.from_utf8_lossy(raw_bytes).trim()
+    if raw_s.is_empty() || raw_s == "null" { return }
+
+    let rd_type = elem.str_or("type", "") catch { std.json.Bad { .. } => "" }
+    let has_index = has_json_field_non_null(elem, "index")
+    let index = elem.u64_or("index", 0) catch { std.json.Bad { .. } => 0 }
+    let has_id = is_json_str_field(elem, "id")
+    let id = if has_id { elem.str_or("id", "") catch { std.json.Bad { .. } => "" } } else { "" }
+    let has_format = is_json_str_field(elem, "format")
+    let format = if has_format { elem.str_or("format", "") catch { std.json.Bad { .. } => "" } } else { "" }
+    let has_text = is_json_str_field(elem, "text")
+    let text = if has_text { elem.str_or("text", "") catch { std.json.Bad { .. } => "" } } else { "" }
+    let has_data = is_json_str_field(elem, "data")
+    let data = if has_data { elem.str_or("data", "") catch { std.json.Bad { .. } => "" } } else { "" }
+    let has_summary = is_json_str_field(elem, "summary")
+    let summary = if has_summary { elem.str_or("summary", "") catch { std.json.Bad { .. } => "" } } else { "" }
+    let has_signature = is_json_str_field(elem, "signature")
+    let signature = if has_signature { elem.str_or("signature", "") catch { std.json.Bad { .. } => "" } } else { "" }
+
+    if !rd_type.is_empty() {
+        for i in 0..items.len() {
+            let same_idx = (items[i].has_index == has_index) && (!has_index || items[i].index == index)
+            let same_type = items[i].rd_type == rd_type
+            let compat_id = !has_id || !items[i].has_id || id.is_empty() || items[i].id.is_empty() || items[i].id == id
+            if same_idx && same_type && compat_id {
+                items[i].merged = true
+                if has_id && !id.is_empty() {
+                    items[i].has_id = true
+                    items[i].id = id
+                }
+                if has_format && !format.is_empty() {
+                    items[i].has_format = true
+                    items[i].format = format
+                }
+                if has_text {
+                    items[i].has_text = true
+                    items[i].text.push(text)
+                }
+                if has_data {
+                    items[i].has_data = true
+                    items[i].data.push(data)
+                }
+                if has_summary {
+                    items[i].has_summary = true
+                    items[i].summary.push(summary)
+                }
+                if has_signature && !signature.is_empty() {
+                    items[i].has_signature = true
+                    items[i].signature.push(signature)
+                }
+                return
+            }
+        }
+    }
+
+    items.push(RdAccum {
+        raw: raw_s,
+        merged: false,
+        has_index: has_index,
+        index: index,
+        rd_type: rd_type,
+        has_id: has_id,
+        id: id,
+        has_format: has_format,
+        format: format,
+        has_text: has_text,
+        text: text,
+        has_data: has_data,
+        data: data,
+        has_summary: has_summary,
+        summary: summary,
+        has_signature: has_signature,
+        signature: signature,
+    })
+}
+
+priv fn encode_reasoning_details(items: [RdAccum]) -> str {
+    if items.is_empty() { return "" }
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("[")
+    for i in 0..items.len() {
+        if i > 0 { b.push_str(",") }
+        let it = items[i]
+        if !it.merged {
+            b.push_str(it.raw)
+        } else {
+            b.push_str("{\"type\":")
+            std.json.push_str(mut b, it.rd_type)
+            if it.has_id {
+                b.push_str(",\"id\":")
+                std.json.push_str(mut b, it.id)
+            }
+            if it.has_format {
+                b.push_str(",\"format\":")
+                std.json.push_str(mut b, it.format)
+            }
+            if it.has_index {
+                b.push_str(",\"index\":${it.index}")
+            }
+            if it.has_text {
+                b.push_str(",\"text\":")
+                std.json.push_str(mut b, it.text)
+            }
+            if it.has_data {
+                b.push_str(",\"data\":")
+                std.json.push_str(mut b, it.data)
+            }
+            if it.has_summary {
+                b.push_str(",\"summary\":")
+                std.json.push_str(mut b, it.summary)
+            }
+            if it.has_signature {
+                b.push_str(",\"signature\":")
+                std.json.push_str(mut b, it.signature)
+            }
+            b.push_str("}")
+        }
+    }
+    b.push_str("]")
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
 /// Parse a non-streaming OpenAI-compatible chat completion JSON response.
 pub fn parse_openai_response(body: str) -> ApiResponse {
     let cur = std.json.Cursor.new(body)
     if (cur.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(err_c) {
-        let msg = err_c.str_or("message", "API returned an error") catch { std.json.Bad { .. } => "API error" }
-        return ApiResponse { error: .Some(msg) }
+        let msg = extract_error_msg(err_c, "API returned an error")
+        if !msg.is_empty() {
+            return ApiResponse { error: .Some(msg) }
+        }
     }
 
     let resp = ApiResponse {}
@@ -178,9 +375,26 @@ pub fn parse_openai_response(body: str) -> ApiResponse {
         return ApiResponse { error: .Some("Empty choices array") }
     }
     resp.stop_reason = choice.str_or("finish_reason", "") catch { std.json.Bad { .. } => "" }
+    let native_fr = choice.str_or("native_finish_reason", "") catch { std.json.Bad { .. } => "" }
+
+    if (choice.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(cerr) {
+        let msg = extract_error_msg(cerr, "upstream error")
+        if !msg.is_empty() {
+            resp.error = .Some(msg)
+        }
+    }
+    if resp.error is .None && resp.stop_reason == "error" {
+        let detail = if !native_fr.is_empty() {
+            "upstream finish_reason=error ($native_fr)"
+        } else {
+            "upstream finish_reason=error"
+        }
+        resp.error = .Some(detail)
+    }
 
     if (choice.opt_field("message") catch { std.json.Bad { .. } => .None }) is .Some(msg) {
         resp.text = msg.str_or("content", "") catch { std.json.Bad { .. } => "" }
+        resp.reasoning_details = extract_raw_json_array(msg, "reasoning_details")
         if (msg.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tcs) {
             loop (i: u64 = 0) {
                 let elem_opt = tcs.next_elem() catch { std.json.Bad { .. } => .None }
@@ -201,12 +415,14 @@ pub fn parse_openai_response(body: str) -> ApiResponse {
 }
 
 /// Parse an OpenAI-compatible SSE stream body (`data: {...}\n\n` ... `data: [DONE]`).
-/// Accumulates streamed text deltas and partial tool_calls deltas by index.
+/// Accumulates streamed text deltas, partial tool_calls deltas, and reasoning_details chunks.
 pub fn parse_openai_sse(body: str) -> ApiResponse {
     let resp = ApiResponse {}
     let tc_ids: Vec<str> = []
     let tc_names: Vec<str> = []
     let tc_args: Vec<str> = []
+    let rd_items: Vec<RdAccum> = []
+    let native_stop_reason = ""
 
     let lines = body.lines()
     for raw_line in lines {
@@ -216,6 +432,13 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
         if payload.is_empty() || payload == "[DONE]" { continue }
 
         let cur = std.json.Cursor.new(payload)
+        if (cur.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(err_c) {
+            let msg = extract_error_msg(err_c, "upstream stream error")
+            if !msg.is_empty() && resp.error is .None {
+                resp.error = .Some(msg)
+            }
+        }
+
         if (cur.opt_field("usage") catch { std.json.Bad { .. } => .None }) is .Some(u) {
             let pt = u.u64_or("prompt_tokens", 0) catch { std.json.Bad { .. } => 0 }
             let ct = u.u64_or("completion_tokens", 0) catch { std.json.Bad { .. } => 0 }
@@ -229,11 +452,28 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
         let .Some(choice) = first_opt else { continue }
         let fr = choice.str_or("finish_reason", "") catch { std.json.Bad { .. } => "" }
         if !fr.is_empty() { resp.stop_reason = fr }
+        let nfr = choice.str_or("native_finish_reason", "") catch { std.json.Bad { .. } => "" }
+        if !nfr.is_empty() { native_stop_reason = nfr }
+
+        if (choice.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(cerr) {
+            let msg = extract_error_msg(cerr, "upstream stream error")
+            if !msg.is_empty() && resp.error is .None {
+                resp.error = .Some(msg)
+            }
+        }
 
         if (choice.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
             let chunk = delta.str_or("content", "") catch { std.json.Bad { .. } => "" }
             if !chunk.is_empty() {
                 resp.text.push(chunk)
+            }
+            if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds) {
+                loop (r: u64 = 0) {
+                    let elem_opt = rds.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(rd_elem) = elem_opt else { break }
+                    push_reasoning_detail_chunk(mut rd_items, rd_elem)
+                    continue(r + 1)
+                }
             }
             if (delta.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tcs) {
                 loop (k: u64 = 0) {
@@ -265,6 +505,16 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
             let args = if tc_args[i].is_empty() { "{}" } else { tc_args[i].clone() }
             resp.tool_calls.push(ToolCall { id: id, name: tc_names[i].clone(), arguments: args })
         }
+    }
+    resp.reasoning_details = encode_reasoning_details(rd_items)
+
+    if resp.error is .None && resp.stop_reason == "error" {
+        let detail = if !native_stop_reason.is_empty() {
+            "upstream finish_reason=error ($native_stop_reason)"
+        } else {
+            "upstream finish_reason=error"
+        }
+        resp.error = .Some(detail)
     }
     resp
 }

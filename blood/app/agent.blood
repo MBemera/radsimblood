@@ -35,6 +35,10 @@ pub fn run_agent_turn(
 
         let resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages)
         sess.api_calls += 1
+        if resp.error is .Some(_) && resp.stop_reason == "error" {
+            resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages)
+            sess.api_calls += 1
+        }
 
         if !print_mode && !sess.cfg.quiet {
             write_stdout("\x1b[2K\r")
@@ -57,6 +61,7 @@ pub fn run_agent_turn(
             role: "assistant",
             content: resp.text.clone(),
             tool_calls: resp.tool_calls.clone(),
+            reasoning_details: resp.reasoning_details.clone(),
         })
 
         if resp.tool_calls.is_empty() {
@@ -221,10 +226,10 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
 }
 
 pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
-    if sess.cfg.quiet {
+    if sess.cfg.quiet && !sess.cfg.banner {
         print_compact_header(sess.cfg)
     } else {
-        play_boot_banner(sess.cfg.banner, sess.cfg)
+        play_boot_banner(true, sess.cfg)
     }
     write_stdout("  Type a prompt, or \x1b[36m/help\x1b[0m for commands, \x1b[36m/exit\x1b[0m to quit.\n\n")
 

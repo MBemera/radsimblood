@@ -53,6 +53,10 @@ pub fn encode_session_json(s: SessionData) -> str {
             }
             b.push_str("]")
         }
+        if !m.reasoning_details.is_empty() {
+            b.push_str(",\"reasoning_details\":")
+            b.push_str(m.reasoning_details)
+        }
         b.push_str("}")
     }
     b.push_str("]}\n")
@@ -88,11 +92,19 @@ pub fn decode_session_json(raw: str) -> Option<SessionData> {
                     continue(j + 1)
                 }
             }
+            let rd = if (item.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rd_cur) {
+                let raw_rd = rd_cur.raw() catch { std.json.Bad { .. } => b"[]"[..] }
+                let s_rd = std.text.from_utf8_lossy(raw_rd).trim()
+                if s_rd.starts_with("[") && s_rd != "[]" { s_rd } else { "" }
+            } else {
+                ""
+            }
             messages.push(ChatMessage {
                 role: role,
                 content: content,
                 tool_call_id: tcid,
                 tool_calls: move tcs,
+                reasoning_details: rd,
             })
             continue(i + 1)
         }

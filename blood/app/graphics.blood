@@ -207,112 +207,694 @@ pub fn supports_kitty_graphics() -> bool needs { std.sys.Env, std.sys.Stdio } {
     false
 }
 
-/// Render one frame of the procedural TrueColor half-block emblem + beveled RADSIM wordmark.
-pub fn render_halfblock_banner_frame(spec_phase: f32, reveal: f32, eye_glow: f32) -> str {
-    let ew: u64 = 14
-    let eh: u64 = 12
-    let out = ""
-    let rev = clamp01(reveal)
+const EMBLEM_WIDTH: u64 = 14
+const EMBLEM_HEIGHT: u64 = 12
+const EMBLEM_ROWS: u64 = 6
+const GAP_WIDTH: u64 = 3
+const BANNER_WIDTH: u64 = 63
+const BANNER_HEIGHT: u64 = 6
+const EMBLEM_CORE_X: f64 = 6.5
+const EMBLEM_CORE_Y: f64 = 5.5
 
-    for row in 0..6u64 {
-        out.push("  ")
-        // 14x12 procedural emblem packed into 6 terminal rows via Unicode half-blocks
-        for col in 0..ew {
-            let u = ((col.to_f32() + 0.5) / ew.to_f32()) * 2.0 - 1.0
-            let v_top = (((row * 2).to_f32() + 0.5) / eh.to_f32()) * 2.0 - 1.0
-            let v_bot = (((row * 2 + 1).to_f32() + 0.5) / eh.to_f32()) * 2.0 - 1.0
-            let (tr, tg, tb, ta) = sample_emblem_pixel(u, v_top, spec_phase, eye_glow)
-            let (br, bg, bb, ba) = sample_emblem_pixel(u, v_bot, spec_phase, eye_glow)
+// 14x12 TrueColor pixel matrix compiled from radsim/assets/radsim_emblem.png
+// (Cloaked Prism Agent emblem). Flat RGBA8: a == 0 means transparent, a == 255 opaque.
+const EMBLEM_PIXELS_RGBA: [u8; 672] = [
+    // Row 0
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+    105,197,244,255, 97,194,244,255, 109,153,238,255, 116,155,235,255,
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+    // Row 1
+    0,0,0,0, 0,0,0,0, 0,0,0,0,
+    95,197,240,255, 97,195,244,255, 94,195,244,255, 95,195,245,255,
+    109,152,239,255, 114,154,239,255, 115,154,237,255, 121,148,230,255,
+    0,0,0,0, 0,0,0,0, 0,0,0,0,
+    // Row 2
+    0,0,0,0, 0,0,0,0, 0,0,0,0,
+    75,225,251,255, 87,200,246,255, 92,193,244,255, 212,246,255,255,
+    212,246,255,255, 112,152,240,255, 119,148,237,255, 138,130,229,255,
+    0,0,0,0, 0,0,0,0, 0,0,0,0,
+    // Row 3
+    0,0,0,0, 0,0,0,0,
+    93,221,245,255, 72,224,252,255, 96,199,224,255, 105,192,229,255,
+    122,206,250,255, 132,168,244,255, 123,155,226,255, 134,138,215,255,
+    145,124,229,255, 160,134,225,255,
+    0,0,0,0, 0,0,0,0,
+    // Row 4
+    0,0,0,0, 0,0,0,0,
+    79,222,250,255, 86,198,240,255,
+    17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255,
+    158,132,232,255, 165,127,228,255,
+    0,0,0,0, 0,0,0,0,
+    // Row 5 (upper glowing cyan eyes at cols 5 & 8)
+    0,0,0,0, 0,0,0,0,
+    91,202,237,255, 64,152,224,255,
+    17,20,30,255, 86,236,255,255, 17,20,30,255, 17,20,30,255, 86,236,255,255, 17,20,30,255,
+    146,118,224,255, 164,125,225,255,
+    0,0,0,0, 0,0,0,0,
+    // Row 6 (lower glowing cyan eyes at cols 5 & 8)
+    0,0,0,0,
+    95,182,228,255, 82,166,229,255, 56,105,147,255,
+    17,20,30,255, 72,224,252,255, 17,20,30,255, 17,20,30,255, 72,224,252,255, 17,20,30,255,
+    96,79,144,255, 149,116,223,255, 157,123,222,255,
+    0,0,0,0,
+    // Row 7
+    0,0,0,0, 0,0,0,0,
+    90,169,233,255, 81,150,210,255,
+    17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255,
+    138,109,204,255, 156,122,225,255,
+    0,0,0,0, 0,0,0,0,
+    // Row 8
+    0,0,0,0,
+    81,223,248,255, 72,198,237,255, 78,157,223,255, 82,168,238,255,
+    20,24,36,255, 17,20,30,255, 17,20,30,255, 20,24,36,255,
+    156,128,232,255, 142,108,214,255, 176,126,225,255, 200,148,235,255,
+    0,0,0,0,
+    // Row 9
+    114,221,240,255, 77,223,248,255, 76,221,249,255, 80,215,250,255,
+    100,164,235,255, 102,147,229,255, 118,168,248,255, 128,140,236,255,
+    123,117,219,255, 148,124,224,255, 197,143,235,255, 198,142,235,255,
+    198,146,234,255, 194,157,226,255,
+    // Row 10
+    0,0,0,0, 0,0,0,0,
+    101,220,245,255, 87,216,249,255, 92,198,247,255, 113,160,240,255,
+    114,157,238,255, 116,127,226,255, 132,128,227,255, 184,139,234,255,
+    200,150,235,255, 202,159,235,255,
+    0,0,0,0, 0,0,0,0,
+    // Row 11
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+    114,158,235,255, 115,157,236,255, 113,127,223,255, 128,131,223,255,
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+]
 
-            // Apply spring reveal fade
-            let r1 = (tr.to_f32() * rev).to_u8()
-            let g1 = (tg.to_f32() * rev).to_u8()
-            let b1 = (tb.to_f32() * rev).to_u8()
-            let r2 = (br.to_f32() * rev).to_u8()
-            let g2 = (bg.to_f32() * rev).to_u8()
-            let b2 = (bb.to_f32() * rev).to_u8()
-
-            if ta > 0 && ba > 0 {
-                out.push("\x1b[38;2;$r1;$g1;${b1}m\x1b[48;2;$r2;$g2;${b2}m▀\x1b[0m")
-            } else if ta > 0 {
-                out.push("\x1b[38;2;$r1;$g1;${b1}m▀\x1b[0m")
-            } else if ba > 0 {
-                out.push("\x1b[38;2;$r2;$g2;${b2}m▄\x1b[0m")
-            } else {
-                out.push(" ")
-            }
-        }
-
-        // Gap + 6-row beveled RADSIM wordmark with cyan-to-violet gradient & specular highlight
-        out.push("   ")
-        let wm = WORDMARK_LINES[row]
-        let t_row = row.to_f32() / 5.0
-        let sweep = clamp01(1.0 - f32_abs(t_row - spec_phase) * 2.6) * 0.35
-        let wr = to_u8_rgb(clamp01((lerp_f32(0.32, 0.78, t_row) + sweep) * rev))
-        let wg = to_u8_rgb(clamp01((lerp_f32(0.86, 0.52, t_row) + sweep) * rev))
-        let wb = to_u8_rgb(clamp01((lerp_f32(0.98, 0.94, t_row) + sweep) * rev))
-        out.push("\x1b[38;2;$wr;$wg;${wb}m$wm\x1b[0m\n")
-    }
-    out
+@derive(Copy, Eq)
+priv struct Rgb {
+    r: u8
+    g: u8
+    b: u8
 }
 
-/// Play the procedural animated boot banner using pkg/motion springs and pkg/timeline timing.
-pub fn play_boot_banner(animate: bool, cfg: Config) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
-    let is_tty = std.sys.Stdio.is_tty(1)
-    let fps = timeline.Fps(30u32)
+@derive(Copy)
+priv struct BannerPalette {
+    primary: Rgb
+    accent: Rgb
+    muted: Rgb
+    white: Rgb
+}
 
-    if animate && is_tty {
-        try { std.sys.Stdio.write_out(HIDE_CURSOR)? } catch { std.sys.IoError { .. } => () }
-        let total_frames: u64 = 18
-        for f in 0..total_frames {
-            let t_ns = timeline.frame_to_ns(f, fps)
-            let t_sec = timeline.to_secs_f32(t_ns)
-            let u = f.to_f32() / (total_frames - 1).to_f32()
-            let spring_pose = motion.sample(motion.POP.enter, 0.0, 0.0, 1.0, t_sec)
-            let reveal = clamp01(spring_pose.x)
-            let spec = motion.ease_at(motion.Ease.glide(), u)
-            let eye = 0.45 + 0.55 * motion.ease_at(motion.Ease.snap(), u)
-            let frame = render_halfblock_banner_frame(spec, reveal, eye)
+priv fn default_banner_palette() -> BannerPalette {
+    // Matches Python RadSim's DEFAULT_PALETTE = "soft-neon"
+    BannerPalette {
+        primary: Rgb { r: 125, g: 211, b: 252 },
+        accent: Rgb { r: 167, g: 139, b: 250 },
+        muted: Rgb { r: 100, g: 116, b: 139 },
+        white: Rgb { r: 245, g: 248, b: 255 },
+    }
+}
 
-            let buf = SYNC_BEGIN.clone()
-            if f > 0 {
-                buf.push("\x1b[6A\r")
-            }
-            buf.push(frame)
-            buf.push(SYNC_END)
-            try { std.sys.Stdio.write_out(buf)? } catch { std.sys.IoError { .. } => () }
-            std.sys.Clock.sleep(std.time.millis(28))
-        }
-        try { std.sys.Stdio.write_out(SHOW_CURSOR)? } catch { std.sys.IoError { .. } => () }
+priv fn clamp01_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn f64_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+/// Round half to even, matching Python 3's round() on non-negative values.
+priv fn round_half_even(x: f64) -> i64 {
+    let fl = x.floor()
+    let diff = x - fl
+    if diff < 0.5 {
+        fl.to_i64()
+    } else if diff > 0.5 {
+        fl.to_i64() + 1
     } else {
-        let frame = render_halfblock_banner_frame(0.55, 1.0, 1.0)
-        try { std.sys.Stdio.write_out(frame)? } catch { std.sys.IoError { .. } => () }
+        let i = fl.to_i64()
+        if i % 2 == 0 { i } else { i + 1 }
+    }
+}
+
+priv fn clamp_u8_i64(v: i64) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+priv fn lerp_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let tc = clamp01_f64(t)
+    let dr = (b.r.to_i64() - a.r.to_i64()).to_f64()
+    let dg = (b.g.to_i64() - a.g.to_i64()).to_f64()
+    let db = (b.b.to_i64() - a.b.to_i64()).to_f64()
+    Rgb {
+        r: clamp_u8_i64(round_half_even(a.r.to_f64() + dr * tc)),
+        g: clamp_u8_i64(round_half_even(a.g.to_f64() + dg * tc)),
+        b: clamp_u8_i64(round_half_even(a.b.to_f64() + db * tc)),
+    }
+}
+
+priv fn scale_rgb(c: Rgb, factor: f64) -> Rgb {
+    Rgb {
+        r: clamp_u8_i64(round_half_even(c.r.to_f64() * factor)),
+        g: clamp_u8_i64(round_half_even(c.g.to_f64() * factor)),
+        b: clamp_u8_i64(round_half_even(c.b.to_f64() * factor)),
+    }
+}
+
+priv fn ease_out_cubic(t: f64) -> f64 {
+    let inv = 1.0 - clamp01_f64(t)
+    1.0 - inv * inv * inv
+}
+
+priv fn fg_ansi(c: Rgb) -> str {
+    "\x1b[38;2;${c.r};${c.g};${c.b}m"
+}
+
+priv fn bg_ansi(c: Rgb) -> str {
+    "\x1b[48;2;${c.r};${c.g};${c.b}m"
+}
+
+priv fn emblem_pixel_at(x: u64, y: u64) -> Option<Rgb> {
+    let idx = (y * EMBLEM_WIDTH + x) * 4
+    if EMBLEM_PIXELS_RGBA[idx + 3] == 0 {
+        return .None
+    }
+    .Some(Rgb {
+        r: EMBLEM_PIXELS_RGBA[idx],
+        g: EMBLEM_PIXELS_RGBA[idx + 1],
+        b: EMBLEM_PIXELS_RGBA[idx + 2],
+    })
+}
+
+priv fn apply_emblem_pixel_lighting(
+    pixel: Option<Rgb>,
+    x: u64,
+    y: u64,
+    emblem_radius: Option<f64>,
+    sheen_center: Option<f64>,
+    colors: BannerPalette,
+) -> Option<Rgb> {
+    let rgb = match pixel {
+        .Some(c) => c,
+        .None => return .None,
     }
 
-    // Upgrade the emblem slot to a crisp procedural PNG via Kitty Graphics Protocol if supported
-    if supports_kitty_graphics() {
-        let png_res = try { render_emblem_png(128, 128, 0.55, 1.0)? } catch {
-            _ => [],
+    if emblem_radius is .Some(rad) {
+        let dist = std.f64.hypot(x.to_f64() - EMBLEM_CORE_X, y.to_f64() - EMBLEM_CORE_Y)
+        if dist > rad {
+            return .None
         }
-        if !png_res.is_empty() {
-            let kseq = build_kitty_graphics_seq(png_res, 6)
-            if !kseq.is_empty() {
-                let overlay = "\x1b[6A\r\x1b[2C$kseq\x1b[6B\r"
+        let edge = rad - dist
+        if edge < 1.8 {
+            let flash = 1.0 - (edge / 1.8)
+            rgb = lerp_rgb(rgb, colors.white, flash * 0.72)
+        }
+    }
+
+    if sheen_center is .Some(sc) {
+        let diag_pos = x.to_f64() - (y.to_f64() * 0.5) * 1.4
+        let delta = f64_abs(diag_pos - sc)
+        if delta < 7.0 {
+            let d = delta / 3.0
+            let intensity = (0.0 - (d * d)).exp()
+            rgb = lerp_rgb(rgb, colors.white, intensity * 0.78)
+        }
+    }
+
+    .Some(rgb)
+}
+
+priv fn render_emblem_row(
+    row_idx: u64,
+    colors: BannerPalette,
+    emblem_radius: Option<f64>,
+    sheen_center: Option<f64>,
+    truecolor: bool,
+) -> str {
+    let top_y = row_idx * 2
+    let bot_y = top_y + 1
+    let out = std.bytes.Bytes.with_capacity(512)
+
+    for x in 0..EMBLEM_WIDTH {
+        let top_rgb = apply_emblem_pixel_lighting(
+            emblem_pixel_at(x, top_y),
+            x,
+            top_y,
+            emblem_radius,
+            sheen_center,
+            colors,
+        )
+        let bot_rgb = apply_emblem_pixel_lighting(
+            emblem_pixel_at(x, bot_y),
+            x,
+            bot_y,
+            emblem_radius,
+            sheen_center,
+            colors,
+        )
+
+        if !truecolor {
+            match (top_rgb, bot_rgb) {
+                (.Some(_), .Some(_)) => out.push_str("█"),
+                (.Some(_), .None) => out.push_str("▀"),
+                (.None, .Some(_)) => out.push_str("▄"),
+                (.None, .None) => out.push_str(" "),
+            }
+            continue
+        }
+
+        match (top_rgb, bot_rgb) {
+            (.None, .None) => {
+                out.push_str(ANSI_RESET)
+                out.push_str(" ")
+            }
+            (.Some(t), .Some(b)) => {
+                if t == b {
+                    out.push_str(ANSI_RESET)
+                    out.push_str(fg_ansi(t))
+                    out.push_str("█")
+                } else {
+                    out.push_str(fg_ansi(t))
+                    out.push_str(bg_ansi(b))
+                    out.push_str("▀")
+                }
+            }
+            (.Some(t), .None) => {
+                out.push_str(ANSI_RESET)
+                out.push_str(fg_ansi(t))
+                out.push_str("▀")
+            }
+            (.None, .Some(b)) => {
+                out.push_str(ANSI_RESET)
+                out.push_str(fg_ansi(b))
+                out.push_str("▄")
+            }
+        }
+    }
+
+    if truecolor {
+        out.push_str(ANSI_RESET)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn is_shadow_glyph(ch: str) -> bool {
+    ch == "╔" || ch == "╗" || ch == "╚" || ch == "╝" || ch == "═" || ch == "║"
+}
+
+priv fn render_wordmark_row(
+    row_idx: u64,
+    colors: BannerPalette,
+    reveal_col: Option<f64>,
+    sheen_center: Option<f64>,
+    truecolor: bool,
+) -> str {
+    let wordmark_start: f64 = (EMBLEM_WIDTH + GAP_WIDTH).to_f64()
+    let wordmark_width: f64 = 45.0
+    let row_lift: f64 = 1.08 - 0.16 * (row_idx.to_f64() / 5.0)
+    let wm = WORDMARK_LINES[row_idx]
+    let out = std.bytes.Bytes.with_capacity(1024)
+
+    let bi: u64 = 0
+    let w_col: u64 = 0
+    while bi < wm.len() {
+        let b0 = wm.byte(bi)
+        let step: u64 = if b0 < 0x80 {
+            1
+        } else if (b0 & 0xE0) == 0xC0 {
+            2
+        } else if (b0 & 0xF0) == 0xE0 {
+            3
+        } else {
+            4
+        }
+        let ch = wm[bi..bi + step]
+        let global_col = wordmark_start + w_col.to_f64()
+        bi += step
+        w_col += 1
+
+        if ch == " " {
+            out.push_str(" ")
+            continue
+        }
+
+        if reveal_col is .Some(rc) {
+            let dist = global_col - rc
+            if dist > 2.2 {
+                out.push_str(" ")
+                continue
+            }
+            if dist > 1.0 {
+                let ch_out = if ch == "█" { "░" } else { "·" }
+                if truecolor {
+                    let glow = lerp_rgb(colors.primary, colors.white, 0.55)
+                    out.push_str(fg_ansi(scale_rgb(glow, 0.6)))
+                }
+                out.push_str(ch_out)
+                continue
+            }
+            if dist > 0.0 {
+                let ch_out = if ch == "█" { "▓" } else { ch }
+                if truecolor {
+                    let glow = lerp_rgb(colors.primary, colors.white, 0.8)
+                    out.push_str(fg_ansi(glow))
+                }
+                out.push_str(ch_out)
+                continue
+            }
+        }
+
+        if !truecolor {
+            out.push_str(ch)
+            continue
+        }
+
+        let t = (w_col - 1).to_f64() / wordmark_width
+        let base_rgb = lerp_rgb(colors.primary, colors.accent, t)
+        let shadow = is_shadow_glyph(ch)
+        let rgb = if shadow {
+            scale_rgb(base_rgb, 0.40)
+        } else {
+            scale_rgb(base_rgb, row_lift)
+        }
+
+        if sheen_center is .Some(sc) {
+            let diag_pos = global_col - row_idx.to_f64() * 1.4
+            let delta = f64_abs(diag_pos - sc)
+            if delta < 7.0 {
+                let d = delta / 3.1
+                let intensity = (0.0 - (d * d)).exp()
+                if shadow {
+                    rgb = lerp_rgb(rgb, base_rgb, intensity * 0.65)
+                } else {
+                    rgb = lerp_rgb(rgb, colors.white, intensity * 0.82)
+                }
+            }
+        }
+
+        out.push_str(fg_ansi(rgb))
+        out.push_str(ch)
+    }
+
+    if truecolor {
+        out.push_str(ANSI_RESET)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn render_banner_frame_lines(
+    colors: BannerPalette,
+    reveal_col: Option<f64>,
+    emblem_glow: f64,
+    sheen_center: Option<f64>,
+    truecolor: bool,
+    blank_emblem: bool,
+) -> Vec<str> {
+    let max_emblem_radius: f64 = 12.0
+    let emblem_radius: Option<f64> = if emblem_glow >= 1.0 {
+        .None
+    } else {
+        let r = emblem_glow * max_emblem_radius
+        .Some(if r < 0.8 { 0.8 } else { r })
+    }
+
+    let lines: Vec<str> = Vec.with_capacity(BANNER_HEIGHT + 1)
+    for row_idx in 0..BANNER_HEIGHT {
+        let emblem_part = if blank_emblem {
+            "              "
+        } else {
+            render_emblem_row(row_idx, colors, emblem_radius, sheen_center, truecolor)
+        }
+        let wordmark_part = render_wordmark_row(row_idx, colors, reveal_col, sheen_center, truecolor)
+        lines.push("  $emblem_part   $wordmark_part")
+    }
+    lines
+}
+
+priv fn render_hairline(colors: BannerPalette, progress: f64, truecolor: bool) -> str {
+    let total_arm: i64 = 30
+    let raw_arm = round_half_even(total_arm.to_f64() * ease_out_cubic(progress))
+    let arm_i64 = if raw_arm < 0 { 0 } else if raw_arm > total_arm { total_arm } else { raw_arm }
+    let arm: u64 = arm_i64.to_u64()
+    let pad_len: u64 = (total_arm - arm_i64).to_u64()
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("  ")
+    for _ in 0..pad_len {
+        out.push_str(" ")
+    }
+
+    if !truecolor {
+        for _ in 0..arm {
+            out.push_str("─")
+        }
+        out.push_str(" ◈ ")
+        for _ in 0..arm {
+            out.push_str("─")
+        }
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+
+    let denom: f64 = if arm > 0 { arm.to_f64() } else { 1.0 }
+    let dim_muted = scale_rgb(colors.muted, 0.45)
+
+    for i in 0..arm {
+        let frac = (i + 1).to_f64() / denom
+        let rgb = lerp_rgb(dim_muted, colors.primary, frac * 0.85)
+        out.push_str(fg_ansi(rgb))
+        out.push_str("─")
+    }
+
+    out.push_str(" ")
+    out.push_str(fg_ansi(lerp_rgb(colors.primary, colors.white, 0.45)))
+    out.push_str("◈ ")
+
+    for i in 0..arm {
+        let frac = 1.0 - (i.to_f64() / denom)
+        let rgb = lerp_rgb(dim_muted, colors.accent, frac * 0.85)
+        out.push_str(fg_ansi(rgb))
+        out.push_str("─")
+    }
+
+    out.push_str(ANSI_RESET)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn build_kitty_graphics_seq_b64(b64: str, rows: u64) -> str {
+    if b64.is_empty() { return "" }
+    let chunk_size: u64 = 4096
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 256)
+    let offset: u64 = 0
+    let first = true
+    while offset < b64.len() {
+        let end = if offset + chunk_size < b64.len() { offset + chunk_size } else { b64.len() }
+        let more: u64 = if end < b64.len() { 1 } else { 0 }
+        if first {
+            out.push_str("\x1b_Ga=T,f=100,r=$rows,C=1,q=2,m=$more;")
+            first = false
+        } else {
+            out.push_str("\x1b_Gm=$more;")
+        }
+        out.push_str(b64[offset..end])
+        out.push_str("\x1b\\")
+        offset = end
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn render_kitty_emblem_overlay(total_lines: u64) -> str {
+    let graphics = build_kitty_graphics_seq_b64(EMBLEM_PNG_B64, BANNER_HEIGHT)
+    if graphics.is_empty() { return "" }
+    "\x1b[${total_lines}A\r\x1b[3C${graphics}\x1b[${total_lines}B\r"
+}
+
+priv fn write_frame_in_place(lines: [str], move_up: u64) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str(SYNC_BEGIN)
+    if move_up > 0 {
+        out.push_str("\x1b[${move_up}A")
+    }
+    for line in lines {
+        out.push_str("\r\x1b[2K")
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.push_str(SYNC_END)
+    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn write_wordmark_frame_in_place(wordmark_lines: [str], hairline: str, move_up: u64) needs { std.sys.Stdio } {
+    let wordmark_col: u64 = 2 + EMBLEM_WIDTH + GAP_WIDTH + 1
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str(SYNC_BEGIN)
+    out.push_str("\x1b[${move_up}A")
+    for line in wordmark_lines {
+        out.push_str("\x1b[${wordmark_col}G\x1b[K")
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.push_str("\r\x1b[2K")
+    out.push_str(hairline)
+    out.push_str("\n")
+    out.push_str(SYNC_END)
+    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Render the settled RadSim banner (6 emblem+wordmark rows + hairline divider).
+pub fn render_settled_banner(truecolor: bool) -> str {
+    let colors = default_banner_palette()
+    let lines = render_banner_frame_lines(colors, .None, 1.0, .None, truecolor, false)
+    lines.push(render_hairline(colors, 1.0, truecolor))
+    let out = std.bytes.Bytes.with_capacity(4096)
+    for line in lines {
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Backwards-compatible helper returning the settled TrueColor half-block banner.
+pub fn render_halfblock_banner_frame(_spec_phase: f32, _reveal: f32, _eye_glow: f32) -> str {
+    render_settled_banner(true)
+}
+
+/// Play the Python-parity kinetic boot banner (radial ignition -> shutter -> specular sheen).
+pub fn play_boot_banner(animate: bool, _cfg: Config) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let truecolor = std.sys.Stdio.is_tty(1)
+    let kitty_graphics = truecolor && supports_kitty_graphics()
+    let run_animation = animate && truecolor
+    let colors = default_banner_palette()
+    let total_lines: u64 = BANNER_HEIGHT + 1
+
+    try { std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => () }
+
+    if run_animation {
+        let wordmark_start: f64 = (EMBLEM_WIDTH + GAP_WIDTH).to_f64()
+        try { std.sys.Stdio.write_out(HIDE_CURSOR)? } catch { std.sys.IoError { .. } => () }
+
+        if kitty_graphics {
+            let initial_frame = render_banner_frame_lines(colors, .Some(0.0), 1.0, .None, truecolor, true)
+            initial_frame.push(render_hairline(colors, 0.0, truecolor))
+            write_frame_in_place(initial_frame, 0)
+            let overlay = render_kitty_emblem_overlay(total_lines)
+            if !overlay.is_empty() {
+                try { std.sys.Stdio.write_out("$SYNC_BEGIN$overlay$SYNC_END")? } catch { std.sys.IoError { .. } => () }
+            }
+
+            // Stage 2: Kinetic shutter materialize across RADSIM (15 frames, ~270ms)
+            for step in 0..15u64 {
+                let frac = ease_out_cubic((step + 1).to_f64() / 15.0)
+                let reveal = wordmark_start + frac * (BANNER_WIDTH.to_f64() - wordmark_start + 3.0)
+                let wm_rows: Vec<str> = Vec.with_capacity(BANNER_HEIGHT)
+                for r in 0..BANNER_HEIGHT {
+                    wm_rows.push(render_wordmark_row(r, colors, .Some(reveal), .None, truecolor))
+                }
+                let hairline = render_hairline(colors, frac * 0.65, truecolor)
+                write_wordmark_frame_in_place(wm_rows, hairline, total_lines)
+                std.sys.Clock.sleep(std.time.millis(18))
+            }
+
+            // Stage 3: Diagonal specular sheen across RADSIM (18 frames, ~320ms)
+            for step in 0..18u64 {
+                let frac = (step + 1).to_f64() / 18.0
+                let sheen = wordmark_start - 4.0 + frac * (BANNER_WIDTH.to_f64() - wordmark_start + 16.0)
+                let hp = 0.65 + frac * 0.55
+                let hairline_prog = if hp > 1.0 { 1.0 } else { hp }
+                let wm_rows: Vec<str> = Vec.with_capacity(BANNER_HEIGHT)
+                for r in 0..BANNER_HEIGHT {
+                    wm_rows.push(render_wordmark_row(r, colors, .None, .Some(sheen), truecolor))
+                }
+                let hairline = render_hairline(colors, hairline_prog, truecolor)
+                write_wordmark_frame_in_place(wm_rows, hairline, total_lines)
+                std.sys.Clock.sleep(std.time.millis(18))
+            }
+
+            // Final crisp settled wordmark + hairline beside the HD agent PNG
+            let final_wm: Vec<str> = Vec.with_capacity(BANNER_HEIGHT)
+            for r in 0..BANNER_HEIGHT {
+                final_wm.push(render_wordmark_row(r, colors, .None, .None, truecolor))
+            }
+            let final_hairline = render_hairline(colors, 1.0, truecolor)
+            write_wordmark_frame_in_place(final_wm, final_hairline, total_lines)
+        } else {
+            let first_paint = true
+
+            // Stage 1: Prism radial core ignition (10 frames, ~180ms)
+            for step in 0..10u64 {
+                let glow = ease_out_cubic((step + 1).to_f64() / 10.0)
+                let frame = render_banner_frame_lines(colors, .Some(0.0), glow, .None, truecolor, false)
+                frame.push(render_hairline(colors, 0.0, truecolor))
+                write_frame_in_place(frame, if first_paint { 0 } else { total_lines })
+                first_paint = false
+                std.sys.Clock.sleep(std.time.millis(18))
+            }
+
+            // Stage 2: Kinetic shutter materialize across RADSIM (15 frames, ~270ms)
+            for step in 0..15u64 {
+                let frac = ease_out_cubic((step + 1).to_f64() / 15.0)
+                let reveal = wordmark_start + frac * (BANNER_WIDTH.to_f64() - wordmark_start + 3.0)
+                let frame = render_banner_frame_lines(colors, .Some(reveal), 1.0, .None, truecolor, false)
+                frame.push(render_hairline(colors, frac * 0.65, truecolor))
+                write_frame_in_place(frame, total_lines)
+                std.sys.Clock.sleep(std.time.millis(18))
+            }
+
+            // Stage 3: Unified diagonal specular sheen across emblem + wordmark (18 frames, ~320ms)
+            for step in 0..18u64 {
+                let frac = (step + 1).to_f64() / 18.0
+                let sheen = -6.0 + frac * (BANNER_WIDTH.to_f64() + 18.0)
+                let hp = 0.65 + frac * 0.55
+                let hairline_prog = if hp > 1.0 { 1.0 } else { hp }
+                let frame = render_banner_frame_lines(colors, .None, 1.0, .Some(sheen), truecolor, false)
+                frame.push(render_hairline(colors, hairline_prog, truecolor))
+                write_frame_in_place(frame, total_lines)
+                std.sys.Clock.sleep(std.time.millis(18))
+            }
+
+            // Final crisp settled frame
+            let final_frame = render_banner_frame_lines(colors, .None, 1.0, .None, truecolor, false)
+            final_frame.push(render_hairline(colors, 1.0, truecolor))
+            write_frame_in_place(final_frame, total_lines)
+        }
+
+        try { std.sys.Stdio.write_out(SHOW_CURSOR)? } catch { std.sys.IoError { .. } => () }
+    } else {
+        let final_frame = render_banner_frame_lines(colors, .None, 1.0, .None, truecolor, kitty_graphics)
+        final_frame.push(render_hairline(colors, 1.0, truecolor))
+        let out = std.bytes.Bytes.with_capacity(4096)
+        for line in final_frame {
+            out.push_str(line)
+            out.push_str("\n")
+        }
+        let s = out.to_str() catch { std.Malformed { .. } => "" }
+        try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+        if kitty_graphics {
+            let overlay = render_kitty_emblem_overlay(total_lines)
+            if !overlay.is_empty() {
                 try { std.sys.Stdio.write_out(overlay)? } catch { std.sys.IoError { .. } => () }
             }
         }
     }
 
-    let mode_tag = if cfg.safe_mode { "safe" } else { "direct" }
-    let stream_tag = if cfg.stream { "stream" } else { "batch" }
-    let sub = "  \x1b[38;2;105;197;244m●\x1b[0m RadSim Blood \x1b[1mv$VERSION\x1b[0m  \x1b[2m│\x1b[0m  ${cfg.provider.as_str()} / \x1b[36m${cfg.model}\x1b[0m  \x1b[2m│\x1b[0m  $mode_tag · $stream_tag\n\n"
-    try { std.sys.Stdio.write_out(sub)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => () }
 }
 
 /// Compact header for --quiet mode.
 pub fn print_compact_header(cfg: Config) needs { std.sys.Stdio } {
     let mode_tag = if cfg.safe_mode { "safe" } else { "direct" }
-    let line = "\x1b[38;2;72;224;252m◆\x1b[0m \x1b[1mradsim-blood\x1b[0m v$VERSION · ${cfg.provider.as_str()}/${cfg.model} ($mode_tag)\n"
+    let colors = default_banner_palette()
+    let mark = if std.sys.Stdio.is_tty(1) {
+        let glyphs: [str; 8] = ["◈", " ", "R", "A", "D", "S", "I", "M"]
+        let out = std.bytes.Bytes.with_capacity(256)
+        for i in 0..8u64 {
+            let rgb = lerp_rgb(colors.primary, colors.accent, i.to_f64() / 7.0)
+            out.push_str(fg_ansi(rgb))
+            out.push_str(glyphs[i])
+        }
+        out.push_str(ANSI_RESET)
+        out.to_str() catch { std.Malformed { .. } => "◈ RADSIM" }
+    } else {
+        "◈ RADSIM"
+    }
+    let line = "$mark · v$VERSION · ${cfg.provider.as_str()}/${cfg.model} ($mode_tag)\n"
     try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => () }
 }
 
