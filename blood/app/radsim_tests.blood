@@ -1,0 +1,525 @@
+namespace radsim_blood
+
+// ── CLI & Config tests ──────────────────────────────────────────────────────
+
+test "cli parses flags and prompt" {
+    let args = parse_cli_args([
+        "--provider", "claude",
+        "--model", "claude-sonnet-4-6",
+        "--print",
+        "--yes",
+        "--no-stream",
+        "--quiet",
+        "fix the bug",
+    ])
+    assert args.parse_error is .None
+    assert args.provider is .Some(p) && p == "claude"
+    assert args.model is .Some(m) && m == "claude-sonnet-4-6"
+    assert args.print_mode
+    assert args.yes
+    assert args.no_stream
+    assert args.quiet
+    assert args.prompt is .Some(pr) && pr == "fix the bug"
+}
+
+test "cli parses graphics export flags" {
+    let args = parse_cli_args(["--render-logo", "/tmp/logo.png", "--export-scene=/tmp/scene"])
+    assert args.parse_error is .None
+    assert args.render_logo is .Some(p) && p == "/tmp/logo.png"
+    assert args.export_scene is .Some(d) && d == "/tmp/scene"
+}
+
+test "cli reports unknown flag" {
+    let args = parse_cli_args(["--not-a-real-flag"])
+    assert args.parse_error is .Some(_)
+}
+
+test "dotenv parser handles quotes and comments" {
+    let env = parse_dotenv("""
+# RadSim config
+OPENROUTER_API_KEY="or-test-123"
+export OPENAI_API_KEY='sk-test-456'
+RADSIM_MODEL = z-ai/glm-5.3
+""")
+    assert env.get_cloned("OPENROUTER_API_KEY") is .Some(v) && v == "or-test-123"
+    assert env.get_cloned("OPENAI_API_KEY") is .Some(v) && v == "sk-test-456"
+    assert env.get_cloned("RADSIM_MODEL") is .Some(v) && v == "z-ai/glm-5.3"
+}
+
+test "model list filters by substring" {
+    let out = format_model_list("glm", .None)
+    assert out.contains("z-ai/glm-5.3")
+    assert !out.contains("claude-opus")
+}
+
+// ── Safety tests ────────────────────────────────────────────────────────────
+
+test "safety blocks catastrophic shell commands" {
+    assert !check_shell_command("rm -rf /").allowed
+    assert !check_shell_command("rm  -rf   /*").allowed
+    assert !check_shell_command("echo hi && rm -rf /").allowed
+    assert !check_shell_command("mkfs.ext4 /dev/sda1").allowed
+    assert !check_shell_command("dd if=/dev/zero of=/dev/sda").allowed
+    assert !check_shell_command(":(){ :|:& };:").allowed
+    assert !check_shell_command("chmod -R 777 /").allowed
+    assert !check_shell_command("").allowed
+}
+
+test "safety allows normal dev commands" {
+    assert check_shell_command("ls -la").allowed
+    assert check_shell_command("git status --short").allowed
+    assert check_shell_command("rm -rf ./build/tmp").allowed
+}
+
+test "safety protects radsim dir and safe-mode secrets" {
+    assert !check_write_path("/home/user/.radsim/.env", false, .Some("/home/user")).allowed
+    assert !check_write_path("/home/user/.radsim/config.json", false, .Some("/home/user")).allowed
+    assert !check_write_path("/home/user/.radsim/sessions/s1.json", false, .Some("/home/user")).allowed
+    assert !check_write_path("/home/user/.radsim", false, .Some("/home/user")).allowed
+    assert !check_write_path("/home/user/foo/../.radsim/settings.json", false, .Some("/home/user")).allowed
+    assert !check_write_path("~/.radsim/.env", false, .None).allowed
+    assert !check_write_path("~/.radsim/anything.txt", false, .None).allowed
+    // Prefix trap: ~/.radsim2 is NOT ~/.radsim
+    assert check_write_path("/home/user/.radsim2/file.txt", false, .Some("/home/user")).allowed
+    // Direct mode allows project .env
+    assert check_write_path(".env", false, .Some("/home/user")).allowed
+    // Safe mode blocks .env, credentials, pem
+    assert !check_write_path(".env", true, .Some("/home/user")).allowed
+    assert !check_write_path("config/credentials.json", true, .Some("/home/user")).allowed
+    assert !check_write_path("keys/server.pem", true, .Some("/home/user")).allowed
+    assert check_write_path("src/main.blood", true, .Some("/home/user")).allowed
+}
+
+test "safety detects secret read files and directories" {
+    // Secret file globs
+    assert !check_secret_read_path(".env", "").allowed
+    assert !check_secret_read_path("/app/.env.local", "").allowed
+    assert !check_secret_read_path("/app/prod.env", "").allowed
+    assert !check_secret_read_path("/home/u/id_rsa", "").allowed
+    assert !check_secret_read_path("/home/u/id_ed25519.pub", "").allowed
+    assert !check_secret_read_path("/etc/tls/server.pem", "").allowed
+    assert !check_secret_read_path("/etc/tls/private.key", "").allowed
+    assert !check_secret_read_path("/etc/tls/cert.p12", "").allowed
+    assert !check_secret_read_path("/home/u/.npmrc", "").allowed
+    assert !check_secret_read_path("/home/u/.netrc", "").allowed
+    assert !check_secret_read_path("/home/u/.git-credentials", "").allowed
+    assert !check_secret_read_path("/app/credentials", "").allowed
+    assert !check_secret_read_path("/app/credentials.json", "").allowed
+    assert !check_secret_read_path("/app/secrets.json", "").allowed
+    assert !check_secret_read_path("/app/service-account-prod.json", "").allowed
+    // Secret directories
+    assert !check_secret_read_path("/home/u/.ssh/config", "").allowed
+    assert !check_secret_read_path("/home/u/.aws/config", "").allowed
+    assert !check_secret_read_path("/home/u/.gnupg/pubring.kbx", "").allowed
+    assert !check_secret_read_path("/home/u/.kube/config", "").allowed
+    assert !check_secret_read_path("/home/u/.docker/config.json", "").allowed
+    assert !check_secret_read_path("/home/u/.gcloud/properties", "").allowed
+    // Traversal resolved via canonical path
+    assert !check_secret_read_path("/home/u/safe.txt", "/home/u/.radsim/.env").allowed
+    // Ordinary source files allowed
+    assert check_secret_read_path("src/main.blood", "/repo/src/main.blood").allowed
+    assert check_secret_read_path("tokenizer.py", "/repo/tokenizer.py").allowed
+    assert check_secret_read_path("README.md", "/repo/README.md").allowed
+}
+
+test "secret reads are refused in print/non-tty mode even with --yes and skipped by search tools" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_sec_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let sub = std.path.join(root, "sub")
+        let ssh_dir = std.path.join(root, ".ssh")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(ssh_dir)?
+
+        let env_file = std.path.join(root, ".env")
+        let secrets_file = std.path.join(root, "secrets.json")
+        let pem_file = std.path.join(root, "server.pem")
+        let ssh_cfg = std.path.join(ssh_dir, "config")
+        let normal_file = std.path.join(root, "notes.txt")
+        let link_to_env = std.path.join(root, "innocent.txt")
+
+        std.sys.write_text(env_file, "API_KEY=SUPER_SECRET_TOKEN\n")?
+        std.sys.write_text(secrets_file, "{\"token\":\"SUPER_SECRET_TOKEN\"}\n")?
+        std.sys.write_text(pem_file, "SUPER_SECRET_TOKEN\n")?
+        std.sys.write_text(ssh_cfg, "Host prod SUPER_SECRET_TOKEN\n")?
+        std.sys.write_text(normal_file, "hello SUPER_SECRET_TOKEN\n")?
+        std.sys.Fs.symlink(env_file, link_to_env)?
+
+        let cfg = Config {
+            provider: .OpenRouter,
+            model: DEFAULT_OPENROUTER_MODEL,
+            api_key: "",
+            base_url: "http://127.0.0.1:9999/v1",
+            auto_confirm: true,
+            print_mode: true,
+        }
+        let state = ToolState {}
+
+        // 1. Direct secret read refused even with auto_confirm: true
+        let r_env = execute_tool("read_file", "{\"file_path\":${json_quote(env_file)}}", cfg, mut state)
+        assert !r_env.ok && !r_env.output.contains("SUPER_SECRET_TOKEN")
+
+        // 2. Traversal path sub/../.env refused
+        let trav = std.path.join(sub, "../.env")
+        let r_trav = execute_tool("read_file", "{\"file_path\":${json_quote(trav)}}", cfg, mut state)
+        assert !r_trav.ok && !r_trav.output.contains("SUPER_SECRET_TOKEN")
+
+        // 3. Symlink to .env refused
+        let r_sym = execute_tool("read_file", "{\"file_path\":${json_quote(link_to_env)}}", cfg, mut state)
+        assert !r_sym.ok && !r_sym.output.contains("SUPER_SECRET_TOKEN")
+
+        // 4. File inside .ssh refused
+        let r_ssh = execute_tool("read_file", "{\"file_path\":${json_quote(ssh_cfg)}}", cfg, mut state)
+        assert !r_ssh.ok && !r_ssh.output.contains("SUPER_SECRET_TOKEN")
+
+        // 5. read_many_files containing a secret file (via symlink) refuses and leaks nothing
+        let r_many = execute_tool(
+            "read_many_files",
+            "{\"file_paths\":[${json_quote(normal_file)},${json_quote(link_to_env)}]}",
+            cfg,
+            mut state,
+        )
+        assert !r_many.ok && !r_many.output.contains("API_KEY=")
+
+        // 6. Ordinary file read succeeds
+        let r_ok = execute_tool("read_file", "{\"file_path\":${json_quote(normal_file)}}", cfg, mut state)
+        assert r_ok.ok && r_ok.output.contains("hello")
+
+        // 7. glob_files skips secret files and secret dirs
+        let r_glob = execute_tool("glob_files", "{\"pattern\":\"**/*\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_glob.ok
+        assert r_glob.output.contains("notes.txt")
+        assert !r_glob.output.contains(".env")
+        assert !r_glob.output.contains("secrets.json")
+        assert !r_glob.output.contains("server.pem")
+        assert !r_glob.output.contains(".ssh")
+
+        // 8. grep_search skips secret files and secret dirs
+        let r_grep = execute_tool("grep_search", "{\"pattern\":\"SUPER_SECRET_TOKEN\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_grep.ok
+        assert r_grep.output.contains("notes.txt")
+        assert !r_grep.output.contains(".env")
+        assert !r_grep.output.contains("secrets.json")
+        assert !r_grep.output.contains("server.pem")
+        assert !r_grep.output.contains(".ssh")
+
+        // 9. search_files skips secret files and secret dirs
+        let r_sf = execute_tool("search_files", "{\"pattern\":\"SUPER_SECRET_TOKEN\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_sf.ok
+        assert r_sf.output.contains("notes.txt")
+        assert !r_sf.output.contains(".env")
+        assert !r_sf.output.contains("secrets.json")
+        assert !r_sf.output.contains("server.pem")
+        assert !r_sf.output.contains(".ssh")
+    }
+}
+
+test "canonical ~/.radsim write protection blocks traversal, symlinks, and nested paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_home_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let fake_home = tmp.path()
+        let radsim_dir = std.path.join(fake_home, ".radsim")
+        let other_dir = std.path.join(fake_home, "work")
+        std.sys.Fs.make_dir_all(radsim_dir)?
+        std.sys.Fs.make_dir_all(other_dir)?
+
+        let cfg_file = std.path.join(radsim_dir, "config.json")
+        std.sys.write_text(cfg_file, "{}\n")?
+
+        let link_file = std.path.join(other_dir, "link_cfg.json")
+        let link_dir = std.path.join(other_dir, "link_radsim")
+        std.sys.Fs.symlink(cfg_file, link_file)?
+        std.sys.Fs.symlink(radsim_dir, link_dir)?
+
+        let h: Option<str> = .Some(fake_home.clone())
+
+        // Direct files & nested non-existent paths under ~/.radsim are blocked
+        assert !check_write_path_canonical(cfg_file, false, h).allowed
+        assert !check_write_path_canonical(std.path.join(radsim_dir, "new.txt"), false, h).allowed
+        assert !check_write_path_canonical(std.path.join(radsim_dir, "sub/deep/new.txt"), false, h).allowed
+        assert !check_write_path_canonical("~/.radsim/agent.json", false, h).allowed
+
+        // Traversal into ~/.radsim is blocked
+        assert !check_write_path_canonical(std.path.join(other_dir, "../.radsim/config.json"), false, h).allowed
+        assert !check_write_path_canonical(std.path.join(other_dir, "../.radsim/new_sub/a.txt"), false, h).allowed
+
+        // Symlinks pointing to ~/.radsim file or dir are blocked
+        assert !check_write_path_canonical(link_file, false, h).allowed
+        assert !check_write_path_canonical(std.path.join(link_dir, "sneaky.txt"), false, h).allowed
+
+        // Normal file outside ~/.radsim is allowed
+        assert check_write_path_canonical(std.path.join(other_dir, "ok.txt"), false, h).allowed
+
+        // Tool dispatch also blocks write_file / create_directory under ~/.radsim
+        let cfg = Config {
+            provider: .OpenRouter,
+            model: DEFAULT_OPENROUTER_MODEL,
+            api_key: "",
+            base_url: "http://127.0.0.1:9999/v1",
+            auto_confirm: true,
+            print_mode: true,
+        }
+        let state = ToolState {}
+        let r_w = execute_tool("write_file", "{\"file_path\":\"~/.radsim/should_not_exist.txt\",\"content\":\"x\"}", cfg, mut state)
+        assert !r_w.ok && r_w.output.contains("BLOCKED")
+        let r_d = execute_tool("create_directory", "{\"directory_path\":\"~/.radsim/should_not_exist_dir\"}", cfg, mut state)
+        assert !r_d.ok && r_d.output.contains("BLOCKED")
+    }
+}
+
+test "grep_search supports real regular expressions and reports invalid regex" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_re_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let f = std.path.join(root, "code.blood")
+        std.sys.write_text(f, "fn foo123() {}\nfn bar_baz() {}\nlet AlphaBeta = 42\n")?
+
+        let cfg = Config {
+            provider: .OpenRouter,
+            model: DEFAULT_OPENROUTER_MODEL,
+            api_key: "",
+            base_url: "http://127.0.0.1:9999/v1",
+            auto_confirm: true,
+            print_mode: true,
+        }
+        let state = ToolState {}
+
+        let r_re = execute_tool("grep_search", "{\"pattern\":\"foo[0-9]+|bar_baz\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_re.ok && r_re.output.contains("foo123") && r_re.output.contains("bar_baz") && !r_re.output.contains("AlphaBeta")
+
+        let r_ic = execute_tool("grep_search", "{\"pattern\":\"alpha.*42$\",\"ignore_case\":true,\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_ic.ok && r_ic.output.contains("AlphaBeta")
+
+        let r_bad = execute_tool("grep_search", "{\"pattern\":\"[unclosed\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert !r_bad.ok && r_bad.output.contains("Invalid regex")
+    }
+}
+
+// ── JSON & SSE parsing tests ────────────────────────────────────────────────
+
+test "openai non-streaming response with tool call parses cleanly" {
+    let body = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"file_path\":\"hello.txt\"}"}}]}}],"usage":{"prompt_tokens":42,"completion_tokens":11}}"#
+    let resp = parse_openai_response(body)
+    assert resp.error is .None
+    assert resp.stop_reason == "tool_calls"
+    assert resp.usage.input_tokens == 42
+    assert resp.usage.output_tokens == 11
+    assert resp.tool_calls.len() == 1
+    assert resp.tool_calls[0].id == "call_1"
+    assert resp.tool_calls[0].name == "read_file"
+    assert resp.tool_calls[0].arguments.contains("hello.txt")
+}
+
+test "openai sse stream assembles text and tool call deltas" {
+    let sse = r#"data: {"choices":[{"delta":{"content":"Hello "},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"content":"world!"},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc","function":{"name":"read_file","arguments":"{\"file_"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"path\":\"a.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}
+
+data: [DONE]
+"#
+    let resp = parse_openai_sse(sse)
+    assert resp.error is .None
+    assert resp.text == "Hello world!"
+    assert resp.stop_reason == "tool_calls"
+    assert resp.usage.input_tokens == 10
+    assert resp.usage.output_tokens == 5
+    assert resp.tool_calls.len() == 1
+    assert resp.tool_calls[0].id == "call_abc"
+    assert resp.tool_calls[0].name == "read_file"
+    assert resp.tool_calls[0].arguments == "{\"file_path\":\"a.txt\"}"
+}
+
+test "anthropic non-streaming and sse responses parse cleanly" {
+    let body = """
+{
+  "stop_reason": "tool_use",
+  "usage": {"input_tokens": 25, "output_tokens": 9},
+  "content": [
+    {"type": "text", "text": "Checking file."},
+    {"type": "tool_use", "id": "toolu_1", "name": "list_directory", "input": {"directory_path": "."}}
+  ]
+}
+"""
+    let resp = parse_anthropic_response(body)
+    assert resp.error is .None
+    assert resp.text == "Checking file."
+    assert resp.tool_calls.len() == 1
+    assert resp.tool_calls[0].id == "toolu_1"
+    assert resp.tool_calls[0].name == "list_directory"
+    assert resp.usage.input_tokens == 25
+
+    let sse = """
+event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":12}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Done."}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}
+"""
+    let sresp = parse_anthropic_sse(sse)
+    assert sresp.text == "Done."
+    assert sresp.stop_reason == "end_turn"
+    assert sresp.usage.input_tokens == 12
+    assert sresp.usage.output_tokens == 4
+}
+
+test "tool schema JSON is valid for openai and anthropic" {
+    let oai = build_tools_json(false)
+    let ant = build_tools_json(true)
+    assert oai.contains("\"type\":\"function\"")
+    assert oai.contains("\"read_file\"")
+    assert oai.contains("\"multi_edit\"")
+    assert ant.contains("\"input_schema\"")
+    assert ant.contains("\"submit_completion\"")
+}
+
+// ── Tool execution tests (hermetic TempDir) ─────────────────────────────────
+
+test "glob matcher handles star, question, and doublestar" {
+    assert glob_match("*.blood", "main.blood")
+    assert !glob_match("*.blood", "dir/main.blood")
+    assert glob_match("**/*.blood", "main.blood")
+    assert glob_match("**/*.blood", "a/b/main.blood")
+    assert glob_match("src/?oo.txt", "src/foo.txt")
+    assert !glob_match("src/?oo.txt", "src/fooo.txt")
+}
+
+test "file, edit, search, todo, and completion tools work end-to-end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_blood_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg = Config {
+            provider: .OpenRouter,
+            model: DEFAULT_OPENROUTER_MODEL,
+            api_key: "",
+            base_url: "http://127.0.0.1:9999/v1",
+            auto_confirm: true,
+        }
+        let state = ToolState {}
+
+        // create_directory
+        let root = tmp.path()
+        let sub = std.path.join(root, "sub")
+        let r_dir = execute_tool("create_directory", "{\"directory_path\":${json_quote(sub)}}", cfg, mut state)
+        assert r_dir.ok
+
+        // write_file
+        let f1 = std.path.join(sub, "demo.txt")
+        let r_w = execute_tool("write_file", "{\"file_path\":${json_quote(f1)},\"content\":\"alpha\\nbeta\\ngamma\\n\"}", cfg, mut state)
+        assert r_w.ok
+
+        // read_file with offset/limit
+        let r_r = execute_tool("read_file", "{\"file_path\":${json_quote(f1)},\"offset\":1,\"limit\":1}", cfg, mut state)
+        assert r_r.ok && r_r.output.contains("2: beta")
+
+        // replace_in_file
+        let r_rep = execute_tool("replace_in_file", "{\"file_path\":${json_quote(f1)},\"old_string\":\"beta\",\"new_string\":\"BETA\"}", cfg, mut state)
+        assert r_rep.ok && !r_rep.diff_preview.is_empty()
+
+        // multi_edit atomic
+        let r_me = execute_tool("multi_edit", "{\"file_path\":${json_quote(f1)},\"edits\":[{\"old_string\":\"alpha\",\"new_string\":\"ALPHA\"},{\"old_string\":\"gamma\",\"new_string\":\"GAMMA\"}]}", cfg, mut state)
+        assert r_me.ok
+
+        let updated = std.sys.Fs.read_text(f1)?
+        assert updated == "ALPHA\nBETA\nGAMMA\n"
+
+        // glob_files
+        let r_glob = execute_tool("glob_files", "{\"pattern\":\"**/*.txt\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_glob.ok && r_glob.output.contains("sub/demo.txt")
+
+        // grep_search
+        let r_grep = execute_tool("grep_search", "{\"pattern\":\"beta\",\"ignore_case\":true,\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_grep.ok && r_grep.output.contains("BETA")
+
+        // search_files
+        let r_sf = execute_tool("search_files", "{\"pattern\":\"GAMMA\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_sf.ok && r_sf.output.contains("sub/demo.txt")
+
+        // run_shell_command (safe echo + blocked rm -rf /)
+        let r_sh = execute_tool("run_shell_command", "{\"command\":\"echo radsim-ok\"}", cfg, mut state)
+        assert r_sh.ok && r_sh.output.contains("radsim-ok")
+        let r_blk = execute_tool("run_shell_command", "{\"command\":\"rm -rf /\"}", cfg, mut state)
+        assert !r_blk.ok && r_blk.output.contains("BLOCKED")
+
+        // todo_write + todo_read
+        let r_tw = execute_tool("todo_write", "{\"todos\":[{\"description\":\"Build binary\",\"status\":\"in_progress\"},{\"description\":\"Run tests\",\"status\":\"pending\"}]}", cfg, mut state)
+        assert r_tw.ok
+        let r_tr = execute_tool("todo_read", "{}", cfg, mut state)
+        assert r_tr.ok && r_tr.output.contains("Build binary")
+
+        // submit_completion
+        let r_sc = execute_tool("submit_completion", "{\"summary\":\"All checks green\"}", cfg, mut state)
+        assert r_sc.ok && state.completed_summary is .Some(s) && s == "All checks green"
+    }
+}
+
+// ── Session round-trip tests ────────────────────────────────────────────────
+
+test "session json encodes and decodes cleanly" {
+    let s = SessionData {
+        id: "sess_1",
+        provider: "openrouter",
+        model: "z-ai/glm-5.3",
+        cwd: "/tmp/proj",
+        messages: [
+            ChatMessage { role: "user", content: "hi" },
+            ChatMessage {
+                role: "assistant",
+                content: "",
+                tool_calls: [ToolCall { id: "c1", name: "git_status", arguments: "{}" }],
+            },
+            ChatMessage { role: "tool", content: "clean", tool_call_id: "c1" },
+        ],
+    }
+    let encoded = encode_session_json(s)
+    let decoded = decode_session_json(encoded)
+    assert decoded is .Some(d) && d.id == "sess_1" && d.messages.len() == 3 && d.messages[1].tool_calls.len() == 1
+}
+
+// ── Procedural graphics & scene plan tests ──────────────────────────────────
+
+test "procedural emblem produces valid PNG, SVG, Kitty sequence, and scene plan" {
+    let png = render_emblem_png(64, 64, 0.5, 1.0)?
+    // PNG magic header: 89 50 4E 47 0D 0A 1A 0A
+    assert png.len() > 100
+    assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4E && png[3] == 0x47
+
+    let svg = render_emblem_svg(256, 0.5)
+    assert svg.contains("<svg") && svg.contains("</svg>")
+
+    let kseq = build_kitty_graphics_seq(png, 6)
+    assert kseq.starts_with("\x1b_Ga=T,f=100,r=6")
+
+    let hb = render_halfblock_banner_frame(0.5, 1.0, 1.0)
+    assert hb.contains("▀") && hb.contains("██████")
+
+    let plan = build_scene_plan_json(10, 30)
+    assert plan.contains("\"version\": 1")
+    assert plan.contains("\"total_frames\": 10")
+    assert plan.contains("\"focal_mm\": 60.0")
+    assert plan.contains("\"specular_phase\":")
+}
+
+test "graphical status widgets render progress, sparkline, and colored diff" {
+    let bar = render_progress_bar(0.5, 10)
+    assert bar.contains("50%")
+
+    let spark = render_sparkline([10, 50, 100, 25])
+    assert spark.contains("█")
+
+    let d = format_colored_diff("demo.blood", "let x = 1\n", "let x = 2\n")
+    assert d.contains("-let x = 1") && d.contains("+let x = 2")
+}

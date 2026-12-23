@@ -80,3 +80,6 @@ uptodate.md
 
 # Lean 4 build artifacts
 formal/.lake/
+.blood/
+blood/.blood/
+blood/bin/

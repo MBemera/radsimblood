@@ -1,0 +1,162 @@
+namespace radsim_blood
+
+pub struct SessionData {
+    pub id: str
+    pub provider: str
+    pub model: str
+    pub cwd: str
+    pub messages: Vec<ChatMessage>
+}
+
+pub fn sessions_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        std.path.join(std.path.join(home, ".radsim"), "sessions")
+    } else {
+        ".radsim_sessions"
+    }
+}
+
+pub fn encode_session_json(s: SessionData) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("{\"id\":")
+    std.json.push_str(mut b, s.id)
+    b.push_str(",\"provider\":")
+    std.json.push_str(mut b, s.provider)
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, s.model)
+    b.push_str(",\"cwd\":")
+    std.json.push_str(mut b, s.cwd)
+    b.push_str(",\"messages\":[")
+    for i in 0..s.messages.len() {
+        if i > 0 { b.push_str(",") }
+        let m = s.messages[i]
+        b.push_str("{\"role\":")
+        std.json.push_str(mut b, m.role)
+        b.push_str(",\"content\":")
+        std.json.push_str(mut b, m.content)
+        if !m.tool_call_id.is_empty() {
+            b.push_str(",\"tool_call_id\":")
+            std.json.push_str(mut b, m.tool_call_id)
+        }
+        if !m.tool_calls.is_empty() {
+            b.push_str(",\"tool_calls\":[")
+            for j in 0..m.tool_calls.len() {
+                if j > 0 { b.push_str(",") }
+                let tc = m.tool_calls[j]
+                b.push_str("{\"id\":")
+                std.json.push_str(mut b, tc.id)
+                b.push_str(",\"name\":")
+                std.json.push_str(mut b, tc.name)
+                b.push_str(",\"arguments\":")
+                std.json.push_str(mut b, tc.arguments)
+                b.push_str("}")
+            }
+            b.push_str("]")
+        }
+        b.push_str("}")
+    }
+    b.push_str("]}\n")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn decode_session_json(raw: str) -> Option<SessionData> {
+    let cur = std.json.Cursor.new(raw)
+    let id = cur.str_or("id", "session") catch { std.json.Bad { .. } => return .None }
+    let provider = cur.str_or("provider", "openrouter") catch { std.json.Bad { .. } => "openrouter" }
+    let model = cur.str_or("model", DEFAULT_OPENROUTER_MODEL) catch { std.json.Bad { .. } => DEFAULT_OPENROUTER_MODEL }
+    let cwd = cur.str_or("cwd", ".") catch { std.json.Bad { .. } => "." }
+    let messages: Vec<ChatMessage> = []
+
+    if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+        loop (i: u64 = 0) {
+            let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(item) = elem_opt else { break }
+            let role = item.str_or("role", "user") catch { std.json.Bad { .. } => "user" }
+            let content = item.str_or("content", "") catch { std.json.Bad { .. } => "" }
+            let tcid = item.str_or("tool_call_id", "") catch { std.json.Bad { .. } => "" }
+            let tcs: Vec<ToolCall> = []
+            if (item.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tc_arr) {
+                loop (j: u64 = 0) {
+                    let tc_opt = tc_arr.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(tc) = tc_opt else { break }
+                    let tid = tc.str_or("id", "call_$j") catch { std.json.Bad { .. } => "call_$j" }
+                    let tname = tc.str_or("name", "") catch { std.json.Bad { .. } => "" }
+                    let targs = tc.str_or("arguments", "{}") catch { std.json.Bad { .. } => "{}" }
+                    if !tname.is_empty() {
+                        tcs.push(ToolCall { id: tid, name: tname, arguments: targs })
+                    }
+                    continue(j + 1)
+                }
+            }
+            messages.push(ChatMessage {
+                role: role,
+                content: content,
+                tool_call_id: tcid,
+                tool_calls: move tcs,
+            })
+            continue(i + 1)
+        }
+    }
+    .Some(SessionData {
+        id: id,
+        provider: provider,
+        model: model,
+        cwd: cwd,
+        messages: move messages,
+    })
+}
+
+pub fn save_session(s: SessionData) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = sessions_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return .None }
+    let path = std.path.join(dir, "${s.id}.json")
+    let json = encode_session_json(s)
+    try { std.sys.write_text(path, json)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(path)
+}
+
+pub fn load_session_by_id_or_path(spec: str) -> Option<SessionData> needs { std.sys.Env, std.sys.Fs } {
+    // Direct file path first
+    let direct = try { std.sys.Fs.read_text(spec)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if !direct.is_empty() {
+        return decode_session_json(direct)
+    }
+    // Look in sessions_dir() by exact or prefix match
+    let dir = sessions_dir()
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        if e.name == "$spec.json" || e.name.starts_with(spec) {
+            let p = std.path.join(dir, e.name)
+            let txt = try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            return decode_session_json(txt)
+        }
+    }
+    .None
+}
+
+pub fn load_latest_session_for_cwd(cwd: str) -> Option<SessionData> needs { std.sys.Env, std.sys.Fs } {
+    let dir = sessions_dir()
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+    entries.sort_by { a, b => b.name.cmp(a.name) }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let p = std.path.join(dir, e.name)
+        let txt = try { std.sys.Fs.read_text(p)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if decode_session_json(txt) is .Some(s) {
+            if s.cwd == cwd || cwd.is_empty() {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}

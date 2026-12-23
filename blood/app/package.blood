@@ -1,0 +1,15 @@
+Package {
+    name: "radsim_blood"
+    src: "."
+    entry: "radsim_blood.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "motion" }
+        Dep { name: "timeline" }
+        Dep { name: "image" }
+        Dep { name: "diff" }
+        Dep { name: "regex" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

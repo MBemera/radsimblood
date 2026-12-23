@@ -1,0 +1,249 @@
+namespace radsim_blood
+
+pub struct AgentSession {
+    pub cfg: Config
+    pub cwd: str
+    pub session_id: str
+    pub system_prompt: str
+    pub messages: Vec<ChatMessage> = []
+    pub tool_state: ToolState = ToolState {}
+    pub total_input_tokens: u64 = 0
+    pub total_output_tokens: u64 = 0
+    pub turn_token_history: Vec<u64> = []
+    pub api_calls: u64 = 0
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Run one user turn through the tool-calling agent loop until the model finishes
+/// with a final answer (no tool calls) or max_turns is reached.
+pub fn run_agent_turn(
+    mut sess: AgentSession,
+    user_input: str,
+    print_mode: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    sess.messages.push(ChatMessage { role: "user", content: user_input.clone() })
+
+    let step: u64 = 0
+    while step < sess.cfg.max_turns {
+        if !print_mode && !sess.cfg.quiet {
+            let spin = spinner_frame(step)
+            write_stdout("  $spin \x1b[2mthinking (${sess.cfg.model})...\x1b[0m\r")
+        }
+
+        let resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages)
+        sess.api_calls += 1
+
+        if !print_mode && !sess.cfg.quiet {
+            write_stdout("\x1b[2K\r")
+        }
+
+        if resp.error is .Some(err_msg) {
+            std.sys.Stdio.eprintln("radsim-blood error: $err_msg")
+            return false
+        }
+
+        sess.total_input_tokens += resp.usage.input_tokens
+        sess.total_output_tokens += resp.usage.output_tokens
+        let turn_toks = resp.usage.input_tokens + resp.usage.output_tokens
+        if turn_toks > 0 {
+            sess.turn_token_history.push(turn_toks)
+        }
+
+        // Record assistant message
+        sess.messages.push(ChatMessage {
+            role: "assistant",
+            content: resp.text.clone(),
+            tool_calls: resp.tool_calls.clone(),
+        })
+
+        if resp.tool_calls.is_empty() {
+            if !resp.text.is_empty() {
+                write_stdout(resp.text)
+                if !resp.text.ends_with("\n") {
+                    write_stdout("\n")
+                }
+            }
+            if !print_mode && !sess.cfg.quiet && (sess.total_input_tokens + sess.total_output_tokens) > 0 {
+                write_stdout("${render_usage_meter(sess.total_input_tokens, sess.total_output_tokens, sess.turn_token_history)}\n")
+            }
+            return true
+        }
+
+        // Print any intermediate assistant commentary before tool execution
+        if !resp.text.is_empty() && !print_mode {
+            write_stdout("${resp.text}\n")
+        }
+
+        // Execute each requested tool call and append tool result message
+        for tc in resp.tool_calls {
+            if !print_mode {
+                write_stdout("  \x1b[38;2;72;224;252m▸\x1b[0m \x1b[1m${tc.name}\x1b[0m")
+                if sess.cfg.verbose {
+                    write_stdout(" \x1b[2m${tc.arguments}\x1b[0m")
+                }
+                write_stdout("\n")
+            }
+
+            let res = execute_tool(tc.name, tc.arguments, sess.cfg, mut sess.tool_state)
+
+            if !print_mode {
+                let badge = if res.ok { "\x1b[32m✓\x1b[0m" } else { "\x1b[31m✗\x1b[0m" }
+                let preview = if res.output.len() > 140 {
+                    let cut = res.output.floor_char_boundary(140)
+                    "${res.output[0..cut]}..."
+                } else {
+                    res.output.clone()
+                }
+                let one_line = preview.replace("\n", " ↵ ")
+                write_stdout("    $badge \x1b[2m$one_line\x1b[0m\n")
+                if !res.diff_preview.is_empty() {
+                    write_stdout(res.diff_preview)
+                }
+                if tc.name == "todo_write" {
+                    write_stdout(render_task_panel(sess.tool_state.todos))
+                }
+            }
+
+            sess.messages.push(ChatMessage {
+                role: "tool",
+                content: res.output,
+                tool_call_id: tc.id.clone(),
+            })
+        }
+
+        step += 1
+    }
+
+    std.sys.Stdio.eprintln("radsim-blood: reached max turns (${sess.cfg.max_turns})")
+    false
+}
+
+/// Handle interactive slash commands. Returns `false` to exit the REPL.
+pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed == "/exit" || trimmed == "/quit" || trimmed == "/q" {
+        let sd = SessionData {
+            id: sess.session_id.clone(),
+            provider: sess.cfg.provider.as_str(),
+            model: sess.cfg.model.clone(),
+            cwd: sess.cwd.clone(),
+            messages: sess.messages.clone(),
+        }
+        if !sess.messages.is_empty() {
+            if save_session(sd) is .Some(p) {
+                write_stdout("  \x1b[2mSaved session to $p\x1b[0m\n")
+            }
+        }
+        write_stdout("  Goodbye.\n")
+        return false
+    }
+
+    if trimmed == "/help" || trimmed == "/h" {
+        write_stdout("""
+  Slash commands:
+    /help              Show this help
+    /model [ID]        Show or switch active model
+    /tools             List available tools
+    /cost, /usage      Show token usage meter & sparkline
+    /tasks             Show live task panel
+    /clear             Clear conversation history
+    /save              Save session JSON now
+    /banner            Replay animated procedural banner
+    /exit, /quit       Save session and exit
+""")
+        return true
+    }
+
+    if trimmed == "/clear" {
+        sess.messages.clear()
+        sess.turn_token_history.clear()
+        write_stdout("  \x1b[32m✓\x1b[0m Conversation cleared.\n")
+        return true
+    }
+
+    if trimmed == "/model" || trimmed.starts_with("/model ") {
+        let rest = if trimmed.len() > 6 { trimmed[6..].trim() } else { "" }
+        if rest.is_empty() {
+            write_stdout("  Active: ${sess.cfg.provider.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
+        } else {
+            sess.cfg.model = rest
+            write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[36m${sess.cfg.model}\x1b[0m\n")
+        }
+        return true
+    }
+
+    if trimmed == "/tools" {
+        let names = core_tool_names()
+        write_stdout("  Available tools (${names.len()}):\n")
+        for n in names {
+            write_stdout("    • $n\n")
+        }
+        return true
+    }
+
+    if trimmed == "/cost" || trimmed == "/usage" {
+        write_stdout("  API calls: ${sess.api_calls}\n")
+        write_stdout("${render_usage_meter(sess.total_input_tokens, sess.total_output_tokens, sess.turn_token_history)}\n")
+        return true
+    }
+
+    if trimmed == "/tasks" {
+        write_stdout(render_task_panel(sess.tool_state.todos))
+        return true
+    }
+
+    if trimmed == "/banner" {
+        play_boot_banner(true, sess.cfg)
+        return true
+    }
+
+    if trimmed == "/save" {
+        let sd = SessionData {
+            id: sess.session_id.clone(),
+            provider: sess.cfg.provider.as_str(),
+            model: sess.cfg.model.clone(),
+            cwd: sess.cwd.clone(),
+            messages: sess.messages.clone(),
+        }
+        if save_session(sd) is .Some(p) {
+            write_stdout("  \x1b[32m✓\x1b[0m Saved session to $p\n")
+        } else {
+            write_stdout("  \x1b[31m✗\x1b[0m Failed to save session\n")
+        }
+        return true
+    }
+
+    write_stdout("  Unknown command: $trimmed (type /help for commands)\n")
+    true
+}
+
+pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    if sess.cfg.quiet {
+        print_compact_header(sess.cfg)
+    } else {
+        play_boot_banner(sess.cfg.banner, sess.cfg)
+    }
+    write_stdout("  Type a prompt, or \x1b[36m/help\x1b[0m for commands, \x1b[36m/exit\x1b[0m to quit.\n\n")
+
+    loop (running: bool = true) {
+        if !running { break }
+        write_stdout("\x1b[38;2;72;224;252mradsim>\x1b[0m ")
+        let line = read_stdin_line()
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            // Check if stdin reached EOF when non-tty
+            if !std.sys.Stdio.is_tty(0) { break }
+            continue(true)
+        }
+        if trimmed.starts_with("/") {
+            let keep = handle_slash_command(mut sess, trimmed)
+            continue(keep)
+        }
+        let _ok = run_agent_turn(mut sess, trimmed, false)
+        write_stdout("\n")
+        continue(true)
+    }
+}

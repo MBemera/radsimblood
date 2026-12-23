@@ -1,0 +1,458 @@
+namespace radsim_blood
+
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+    pub tool_call_id: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+}
+
+pub struct Usage {
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+}
+
+pub struct ApiResponse {
+    pub text: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    pub usage: Usage = Usage {}
+    pub stop_reason: str = ""
+    pub error: Option<str> = .None
+}
+
+/// Build an OpenAI-compatible /chat/completions request JSON body
+/// (used by OpenRouter, OpenAI, and RunPod/vLLM).
+pub fn build_openai_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [ChatMessage],
+    tools_json: str,
+    stream: bool,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, model)
+    b.push_str(",\"stream\":")
+    b.push_str(if stream { "true" } else { "false" })
+    b.push_str(",\"messages\":[")
+
+    // System message first
+    b.push_str("{\"role\":\"system\",\"content\":")
+    std.json.push_str(mut b, system_prompt)
+    b.push_str("}")
+
+    for m in messages {
+        b.push_str(",{\"role\":")
+        std.json.push_str(mut b, m.role)
+        if m.role == "tool" {
+            b.push_str(",\"tool_call_id\":")
+            std.json.push_str(mut b, m.tool_call_id)
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, m.content)
+        } else if m.role == "assistant" && !m.tool_calls.is_empty() {
+            b.push_str(",\"content\":")
+            if m.content.is_empty() {
+                b.push_str("null")
+            } else {
+                std.json.push_str(mut b, m.content)
+            }
+            b.push_str(",\"tool_calls\":[")
+            for idx in 0..m.tool_calls.len() {
+                if idx > 0 { b.push_str(",") }
+                let tc = m.tool_calls[idx]
+                b.push_str("{\"id\":")
+                std.json.push_str(mut b, tc.id)
+                b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                std.json.push_str(mut b, tc.name)
+                b.push_str(",\"arguments\":")
+                std.json.push_str(mut b, tc.arguments)
+                b.push_str("}}")
+            }
+            b.push_str("]")
+        } else {
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, m.content)
+        }
+        b.push_str("}")
+    }
+
+    b.push_str("],\"tools\":")
+    b.push_str(tools_json)
+    b.push_str(",\"tool_choice\":\"auto\"}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Build an Anthropic Messages API (/messages) request JSON body.
+pub fn build_anthropic_request_json(
+    model: str,
+    system_prompt: str,
+    messages: [ChatMessage],
+    tools_json: str,
+    stream: bool,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, model)
+    b.push_str(",\"max_tokens\":8192,\"stream\":")
+    b.push_str(if stream { "true" } else { "false" })
+    b.push_str(",\"system\":")
+    std.json.push_str(mut b, system_prompt)
+    b.push_str(",\"messages\":[")
+
+    let first = true
+    for m in messages {
+        if !first { b.push_str(",") }
+        first = false
+        if m.role == "tool" {
+            b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+            std.json.push_str(mut b, m.tool_call_id)
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, m.content)
+            b.push_str("}]}")
+        } else if m.role == "assistant" && !m.tool_calls.is_empty() {
+            b.push_str("{\"role\":\"assistant\",\"content\":[")
+            let has_block = false
+            if !m.content.is_empty() {
+                b.push_str("{\"type\":\"text\",\"text\":")
+                std.json.push_str(mut b, m.content)
+                b.push_str("}")
+                has_block = true
+            }
+            for tc in m.tool_calls {
+                if has_block { b.push_str(",") }
+                has_block = true
+                b.push_str("{\"type\":\"tool_use\",\"id\":")
+                std.json.push_str(mut b, tc.id)
+                b.push_str(",\"name\":")
+                std.json.push_str(mut b, tc.name)
+                b.push_str(",\"input\":")
+                if tc.arguments.trim().is_empty() {
+                    b.push_str("{}")
+                } else {
+                    b.push_str(tc.arguments)
+                }
+                b.push_str("}")
+            }
+            b.push_str("]}")
+        } else {
+            b.push_str("{\"role\":")
+            std.json.push_str(mut b, m.role)
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, m.content)
+            b.push_str("}")
+        }
+    }
+
+    b.push_str("],\"tools\":")
+    b.push_str(tools_json)
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Parse a non-streaming OpenAI-compatible chat completion JSON response.
+pub fn parse_openai_response(body: str) -> ApiResponse {
+    let cur = std.json.Cursor.new(body)
+    if (cur.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(err_c) {
+        let msg = err_c.str_or("message", "API returned an error") catch { std.json.Bad { .. } => "API error" }
+        return ApiResponse { error: .Some(msg) }
+    }
+
+    let resp = ApiResponse {}
+    if (cur.opt_field("usage") catch { std.json.Bad { .. } => .None }) is .Some(u) {
+        resp.usage.input_tokens = u.u64_or("prompt_tokens", 0) catch { std.json.Bad { .. } => 0 }
+        resp.usage.output_tokens = u.u64_or("completion_tokens", 0) catch { std.json.Bad { .. } => 0 }
+    }
+
+    let choices_opt = cur.opt_field("choices") catch { std.json.Bad { .. } => .None }
+    let .Some(choices) = choices_opt else {
+        return ApiResponse { error: .Some("Malformed response: missing choices") }
+    }
+    let first_opt = choices.next_elem() catch { std.json.Bad { .. } => .None }
+    let .Some(choice) = first_opt else {
+        return ApiResponse { error: .Some("Empty choices array") }
+    }
+    resp.stop_reason = choice.str_or("finish_reason", "") catch { std.json.Bad { .. } => "" }
+
+    if (choice.opt_field("message") catch { std.json.Bad { .. } => .None }) is .Some(msg) {
+        resp.text = msg.str_or("content", "") catch { std.json.Bad { .. } => "" }
+        if (msg.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tcs) {
+            loop (i: u64 = 0) {
+                let elem_opt = tcs.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(tc) = elem_opt else { break }
+                let id = tc.str_or("id", "call_$i") catch { std.json.Bad { .. } => "call_$i" }
+                if (tc.opt_field("function") catch { std.json.Bad { .. } => .None }) is .Some(fn_obj) {
+                    let name = fn_obj.str_or("name", "") catch { std.json.Bad { .. } => "" }
+                    let args = fn_obj.str_or("arguments", "{}") catch { std.json.Bad { .. } => "{}" }
+                    if !name.is_empty() {
+                        resp.tool_calls.push(ToolCall { id: id, name: name, arguments: args })
+                    }
+                }
+                continue(i + 1)
+            }
+        }
+    }
+    resp
+}
+
+/// Parse an OpenAI-compatible SSE stream body (`data: {...}\n\n` ... `data: [DONE]`).
+/// Accumulates streamed text deltas and partial tool_calls deltas by index.
+pub fn parse_openai_sse(body: str) -> ApiResponse {
+    let resp = ApiResponse {}
+    let tc_ids: Vec<str> = []
+    let tc_names: Vec<str> = []
+    let tc_args: Vec<str> = []
+
+    let lines = body.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if !line.starts_with("data:") { continue }
+        let payload = line[5..].trim()
+        if payload.is_empty() || payload == "[DONE]" { continue }
+
+        let cur = std.json.Cursor.new(payload)
+        if (cur.opt_field("usage") catch { std.json.Bad { .. } => .None }) is .Some(u) {
+            let pt = u.u64_or("prompt_tokens", 0) catch { std.json.Bad { .. } => 0 }
+            let ct = u.u64_or("completion_tokens", 0) catch { std.json.Bad { .. } => 0 }
+            if pt > 0 { resp.usage.input_tokens = pt }
+            if ct > 0 { resp.usage.output_tokens = ct }
+        }
+
+        let choices_opt = cur.opt_field("choices") catch { std.json.Bad { .. } => .None }
+        let .Some(choices) = choices_opt else { continue }
+        let first_opt = choices.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(choice) = first_opt else { continue }
+        let fr = choice.str_or("finish_reason", "") catch { std.json.Bad { .. } => "" }
+        if !fr.is_empty() { resp.stop_reason = fr }
+
+        if (choice.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
+            let chunk = delta.str_or("content", "") catch { std.json.Bad { .. } => "" }
+            if !chunk.is_empty() {
+                resp.text.push(chunk)
+            }
+            if (delta.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tcs) {
+                loop (k: u64 = 0) {
+                    let elem_opt = tcs.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(tc) = elem_opt else { break }
+                    let idx = tc.u64_or("index", k) catch { std.json.Bad { .. } => k }
+                    while tc_ids.len() <= idx {
+                        tc_ids.push("")
+                        tc_names.push("")
+                        tc_args.push("")
+                    }
+                    let id_part = tc.str_or("id", "") catch { std.json.Bad { .. } => "" }
+                    if !id_part.is_empty() { tc_ids[idx] = id_part }
+                    if (tc.opt_field("function") catch { std.json.Bad { .. } => .None }) is .Some(fn_obj) {
+                        let name_part = fn_obj.str_or("name", "") catch { std.json.Bad { .. } => "" }
+                        let arg_part = fn_obj.str_or("arguments", "") catch { std.json.Bad { .. } => "" }
+                        if !name_part.is_empty() { tc_names[idx].push(name_part) }
+                        if !arg_part.is_empty() { tc_args[idx].push(arg_part) }
+                    }
+                    continue(k + 1)
+                }
+            }
+        }
+    }
+
+    for i in 0..tc_names.len() {
+        if !tc_names[i].is_empty() {
+            let id = if tc_ids[i].is_empty() { "call_$i" } else { tc_ids[i].clone() }
+            let args = if tc_args[i].is_empty() { "{}" } else { tc_args[i].clone() }
+            resp.tool_calls.push(ToolCall { id: id, name: tc_names[i].clone(), arguments: args })
+        }
+    }
+    resp
+}
+
+/// Parse a non-streaming Anthropic Messages API JSON response.
+pub fn parse_anthropic_response(body: str) -> ApiResponse {
+    let cur = std.json.Cursor.new(body)
+    if (cur.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(err_c) {
+        let msg = err_c.str_or("message", "Anthropic API error") catch { std.json.Bad { .. } => "Anthropic error" }
+        return ApiResponse { error: .Some(msg) }
+    }
+    let resp = ApiResponse {}
+    resp.stop_reason = cur.str_or("stop_reason", "") catch { std.json.Bad { .. } => "" }
+    if (cur.opt_field("usage") catch { std.json.Bad { .. } => .None }) is .Some(u) {
+        resp.usage.input_tokens = u.u64_or("input_tokens", 0) catch { std.json.Bad { .. } => 0 }
+        resp.usage.output_tokens = u.u64_or("output_tokens", 0) catch { std.json.Bad { .. } => 0 }
+    }
+    if (cur.opt_field("content") catch { std.json.Bad { .. } => .None }) is .Some(blocks) {
+        loop (i: u64 = 0) {
+            let elem_opt = blocks.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(blk) = elem_opt else { break }
+            let btype = blk.str_or("type", "") catch { std.json.Bad { .. } => "" }
+            if btype == "text" {
+                let t = blk.str_or("text", "") catch { std.json.Bad { .. } => "" }
+                resp.text.push(t)
+            } else if btype == "tool_use" {
+                let id = blk.str_or("id", "toolu_$i") catch { std.json.Bad { .. } => "toolu_$i" }
+                let name = blk.str_or("name", "") catch { std.json.Bad { .. } => "" }
+                let args = if (blk.opt_field("input") catch { std.json.Bad { .. } => .None }) is .Some(inp) {
+                    let raw = inp.raw() catch { std.json.Bad { .. } => b"{}"[..] }
+                    std.text.from_utf8_lossy(raw)
+                } else {
+                    "{}"
+                }
+                if !name.is_empty() {
+                    resp.tool_calls.push(ToolCall { id: id, name: name, arguments: args })
+                }
+            }
+            continue(i + 1)
+        }
+    }
+    resp
+}
+
+/// Parse an Anthropic Messages SSE stream body.
+pub fn parse_anthropic_sse(body: str) -> ApiResponse {
+    let resp = ApiResponse {}
+    let tc_ids: Vec<str> = []
+    let tc_names: Vec<str> = []
+    let tc_args: Vec<str> = []
+    let cur_tool_idx: Option<u64> = .None
+
+    let lines = body.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if !line.starts_with("data:") { continue }
+        let payload = line[5..].trim()
+        if payload.is_empty() { continue }
+        let cur = std.json.Cursor.new(payload)
+        let ev_type = cur.str_or("type", "") catch { std.json.Bad { .. } => "" }
+
+        if ev_type == "message_start" {
+            if (cur.opt_field("message") catch { std.json.Bad { .. } => .None }) is .Some(msg) {
+                if (msg.opt_field("usage") catch { std.json.Bad { .. } => .None }) is .Some(u) {
+                    resp.usage.input_tokens = u.u64_or("input_tokens", 0) catch { std.json.Bad { .. } => 0 }
+                }
+            }
+        } else if ev_type == "content_block_start" {
+            if (cur.opt_field("content_block") catch { std.json.Bad { .. } => .None }) is .Some(blk) {
+                let bt = blk.str_or("type", "") catch { std.json.Bad { .. } => "" }
+                if bt == "tool_use" {
+                    let idx = tc_names.len()
+                    tc_ids.push(blk.str_or("id", "toolu_$idx") catch { std.json.Bad { .. } => "toolu_$idx" })
+                    tc_names.push(blk.str_or("name", "") catch { std.json.Bad { .. } => "" })
+                    tc_args.push("")
+                    cur_tool_idx = .Some(idx)
+                } else {
+                    cur_tool_idx = .None
+                }
+            }
+        } else if ev_type == "content_block_delta" {
+            if (cur.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
+                let dt = delta.str_or("type", "") catch { std.json.Bad { .. } => "" }
+                if dt == "text_delta" {
+                    let t = delta.str_or("text", "") catch { std.json.Bad { .. } => "" }
+                    resp.text.push(t)
+                } else if dt == "input_json_delta" {
+                    if cur_tool_idx is .Some(idx) {
+                        let pj = delta.str_or("partial_json", "") catch { std.json.Bad { .. } => "" }
+                        tc_args[idx].push(pj)
+                    }
+                }
+            }
+        } else if ev_type == "message_delta" {
+            if (cur.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
+                resp.stop_reason = delta.str_or("stop_reason", resp.stop_reason) catch { std.json.Bad { .. } => resp.stop_reason.clone() }
+            }
+            if (cur.opt_field("usage") catch { std.json.Bad { .. } => .None }) is .Some(u) {
+                resp.usage.output_tokens = u.u64_or("output_tokens", resp.usage.output_tokens) catch { std.json.Bad { .. } => resp.usage.output_tokens }
+            }
+        }
+    }
+
+    for i in 0..tc_names.len() {
+        if !tc_names[i].is_empty() {
+            let args = if tc_args[i].trim().is_empty() { "{}" } else { tc_args[i].clone() }
+            resp.tool_calls.push(ToolCall { id: tc_ids[i].clone(), name: tc_names[i].clone(), arguments: args })
+        }
+    }
+    resp
+}
+
+priv fn trim_trailing_slash(u: str) -> str {
+    if u.ends_with("/") && u.len() > 1 {
+        u[0..u.len() - 1].clone()
+    } else {
+        u.clone()
+    }
+}
+
+/// Send a chat completion request to the configured provider using Blood's pure-Blood http client.
+pub fn send_chat_request(
+    cfg: Config,
+    system_prompt: str,
+    messages: [ChatMessage],
+) -> ApiResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let is_anthropic = cfg.provider == .Claude
+    let tools_json = build_tools_json(is_anthropic)
+    let base = trim_trailing_slash(cfg.base_url)
+    let url = if is_anthropic { "$base/messages" } else { "$base/chat/completions" }
+    let body_json = if is_anthropic {
+        build_anthropic_request_json(cfg.model, system_prompt, messages, tools_json, cfg.stream)
+    } else {
+        build_openai_request_json(cfg.model, system_prompt, messages, tools_json, cfg.stream)
+    }
+
+    let req_res = try {
+        let r = http.ClientRequest.post(url)
+            .with_json_body(body_json)
+            .with_header("User-Agent", "radsim-blood/$VERSION")?
+        if is_anthropic {
+            let r2 = r.with_header("x-api-key", cfg.api_key)?
+            r2.with_header("anthropic-version", "2023-06-01")?
+        } else {
+            let r2 = if !cfg.api_key.is_empty() {
+                r.with_bearer(cfg.api_key)?
+            } else {
+                r
+            }
+            if cfg.provider == .OpenRouter {
+                let r3 = r2.with_header("HTTP-Referer", "https://github.com/MBemera/Radsim")?
+                r3.with_header("X-Title", "RadSim Blood")?
+            } else {
+                r2
+            }
+        }
+    } catch {
+        _ => return ApiResponse { error: .Some("Invalid HTTP header (check API key characters)") },
+    }
+
+    let allow_local = url.starts_with("http://")
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: allow_local,
+        allow_private_ips: allow_local,
+    }
+
+    let http_resp = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        try { http.Client.execute(req_res)? } catch {
+            http.ClientError.Request { kind, .. } => {
+                return ApiResponse { error: .Some("HTTP request failed: ${std.text.show(kind)}") }
+            },
+            http.ClientError.Response { status, body, .. } => {
+                let err_txt = std.text.from_utf8_lossy(body)
+                return ApiResponse { error: .Some("HTTP $status: $err_txt") }
+            },
+        }
+    }
+
+    let resp_text = std.text.from_utf8_lossy(http_resp.body)
+    if http_resp.status < 200 || http_resp.status >= 300 {
+        return ApiResponse { error: .Some("HTTP ${http_resp.status}: $resp_text") }
+    }
+
+    // Detect SSE response by content or streaming flag
+    let is_sse = cfg.stream && (resp_text.contains("data:") || resp_text.contains("event:"))
+    if is_anthropic {
+        if is_sse { parse_anthropic_sse(resp_text) } else { parse_anthropic_response(resp_text) }
+    } else {
+        if is_sse { parse_openai_sse(resp_text) } else { parse_openai_response(resp_text) }
+    }
+}

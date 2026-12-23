@@ -1,0 +1,535 @@
+namespace radsim_blood
+
+const SYNC_BEGIN: str = "\x1b[?2026h"
+const SYNC_END: str = "\x1b[?2026l"
+const HIDE_CURSOR: str = "\x1b[?25l"
+const SHOW_CURSOR: str = "\x1b[?25h"
+const ANSI_RESET: str = "\x1b[0m"
+
+const WORDMARK_LINES: [str; 6] = [
+    "██████╗  █████╗ ██████╗ ███████╗██╗███╗   ███╗",
+    "██╔══██╗██╔══██╗██╔══██╗██╔════╝██║████╗ ████║",
+    "██████╔╝███████║██║  ██║███████╗██║██╔████╔██║",
+    "██╔══██╗██╔══██╗██║  ██║╚════██║██║██║╚██╔╝██║",
+    "██║  ██║██║  ██║██████╔╝███████║██║██║ ╚═╝ ██║",
+    "╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ╚══════╝╚═╝╚═╝     ╚═╝",
+]
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * clamp01(t)
+}
+
+priv fn f32_abs(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn to_u8_rgb(v: f32) -> u8 {
+    let c = clamp01(v) * 255.0 + 0.5
+    c.to_u8()
+}
+
+/// Evaluate one normalized pixel (u, v in [-1, 1]) of the Cloaked Prism Agent emblem.
+/// Returns (r, g, b, a) in [0, 255].
+priv fn sample_emblem_pixel(u: f32, v: f32, spec_phase: f32, eye_glow: f32) -> (u8, u8, u8, u8) {
+    let au = f32_abs(u)
+
+    // Outer hexagonal/diamond cloak silhouette
+    let hood_top = v < -0.15
+    let in_outer = if hood_top {
+        // Pointed faceted hood: |u| <= 0.85 * (1.0 + (v + 0.15) * 1.15)
+        let lim = 0.82 * (1.0 + (v + 0.15) * 1.10)
+        v >= -0.92 && au <= lim
+    } else if v <= 0.55 {
+        // Wide shoulders/cloak body
+        let lim = 0.82 + (v + 0.15) * 0.18
+        au <= lim
+    } else {
+        // Tapered prism base
+        let lim = 0.94 - (v - 0.55) * 2.15
+        v <= 0.92 && au <= lim
+    }
+
+    if !in_outer {
+        return (0, 0, 0, 0)
+    }
+
+    // Inner obsidian visor cutout
+    let in_visor = au <= 0.44 && v >= -0.24 && v <= 0.34
+        && (au + (v - 0.05) * (v - 0.05) * 0.65) <= 0.48
+
+    if in_visor {
+        // Glowing cyan eyes inside the visor
+        let lx = u + 0.20
+        let rx = u - 0.20
+        let ey = v - 0.02
+        let dl2 = lx * lx + ey * ey * 1.6
+        let dr2 = rx * rx + ey * ey * 1.6
+        let d2 = if dl2 < dr2 { dl2 } else { dr2 }
+        let core = if d2 < 0.0085 { 1.0 } else { 0.0 }
+        let halo = clamp01(1.0 - d2 * 18.0) * eye_glow
+        let g_amt = clamp01(core * eye_glow + halo * 0.65)
+        let r = lerp_f32(17.0 / 255.0, 120.0 / 255.0, g_amt)
+        let g = lerp_f32(20.0 / 255.0, 245.0 / 255.0, g_amt)
+        let b = lerp_f32(30.0 / 255.0, 255.0 / 255.0, g_amt)
+        return (to_u8_rgb(r), to_u8_rgb(g), to_u8_rgb(b), 255)
+    }
+
+    // Faceted prism shading: left half cyan-blue, right half indigo-violet
+    let t_lr = clamp01((u + 0.95) / 1.90)
+    let facet = if u < 0.0 {
+        if v < 0.1 { 0.12 } else { 0.04 }
+    } else {
+        if v < 0.1 { -0.05 } else { 0.06 }
+    }
+
+    let base_r = lerp_f32(0.28, 0.76, t_lr) + facet
+    let base_g = lerp_f32(0.84, 0.48, t_lr) + facet * 0.5
+    let base_b = lerp_f32(0.98, 0.92, t_lr)
+
+    // Brushed-metal diagonal specular sweep controlled by spec_phase in [0, 1]
+    let sweep_pos = -1.6 + spec_phase * 3.2
+    let diag = (u * 0.75 + v * 0.66) - sweep_pos
+    let spec = clamp01(1.0 - f32_abs(diag) * 4.5)
+    let spec2 = spec * spec * 0.55
+
+    // Subtle ridge highlight along center seam
+    let ridge = clamp01(1.0 - au * 14.0) * (if v < -0.24 { 0.35 } else { 0.12 })
+
+    let r = clamp01(base_r + spec2 + ridge)
+    let g = clamp01(base_g + spec2 + ridge)
+    let b = clamp01(base_b + spec2 * 0.8 + ridge)
+    (to_u8_rgb(r), to_u8_rgb(g), to_u8_rgb(b), 255)
+}
+
+/// Render the procedural Cloaked Prism Agent emblem into an RGBA8 image.Image.
+pub fn render_emblem_rgba(w: u32, h: u32, spec_phase: f32, eye_glow: f32) -> image.Image {
+    let total = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    for y in 0..h.to_u64() {
+        let v = ((y.to_f32() + 0.5) / hf) * 2.0 - 1.0
+        for x in 0..w.to_u64() {
+            let u = ((x.to_f32() + 0.5) / wf) * 2.0 - 1.0
+            let (r, g, b, a) = sample_emblem_pixel(u, v, spec_phase, eye_glow)
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(a)
+        }
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+/// Render the procedural emblem directly to PNG bytes using pure-Blood pkg/image.
+pub fn render_emblem_png(w: u32, h: u32, spec_phase: f32, eye_glow: f32) -> Vec<u8> fails { image.Error } {
+    let img = render_emblem_rgba(w, h, spec_phase, eye_glow)
+    image.png_encode(img)?
+}
+
+/// Render a crisp vector SVG of the faceted Cloaked Prism Agent emblem.
+pub fn render_emblem_svg(size: u32, spec_phase: f32) -> str {
+    let gx = (15.0 + clamp01(spec_phase) * 70.0).to_u64()
+    """
+<svg xmlns="http://www.w3.org/2000/svg" width="$size" height="$size" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="cloakL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#48e0fc"/>
+      <stop offset="${gx}%" stop-color="#69c5f4"/>
+      <stop offset="100%" stop-color="#4078c0"/>
+    </linearGradient>
+    <linearGradient id="cloakR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7c8ef0"/>
+      <stop offset="${gx}%" stop-color="#a57fe4"/>
+      <stop offset="100%" stop-color="#c894eb"/>
+    </linearGradient>
+    <radialGradient id="eyeGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#d4f6ff"/>
+      <stop offset="55%" stop-color="#48e0fc"/>
+      <stop offset="100%" stop-color="#11141e" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="256" height="256" rx="36" fill="#0d1018"/>
+  <polygon points="128,18 28,118 46,204 128,238" fill="url(#cloakL)"/>
+  <polygon points="128,18 228,118 210,204 128,238" fill="url(#cloakR)"/>
+  <polygon points="128,18 116,96 128,108 140,96" fill="#d4f6ff" opacity="0.65"/>
+  <polygon points="72,102 184,102 174,174 128,188 82,174" fill="#11141e"/>
+  <circle cx="102" cy="134" r="18" fill="url(#eyeGlow)"/>
+  <circle cx="154" cy="134" r="18" fill="url(#eyeGlow)"/>
+  <circle cx="102" cy="134" r="6" fill="#e6fbff"/>
+  <circle cx="154" cy="134" r="6" fill="#e6fbff"/>
+</svg>
+"""
+}
+
+/// Encode PNG bytes into a chunked Kitty Graphics Protocol escape sequence.
+pub fn build_kitty_graphics_seq(png_bytes: [u8], rows: u64) -> str {
+    let b64 = std.enc.base64_str(png_bytes, std.enc.Base64.Standard)
+    if b64.is_empty() { return "" }
+    let chunk_size: u64 = 4096
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 256)
+    let offset: u64 = 0
+    let first = true
+    while offset < b64.len() {
+        let end = if offset + chunk_size < b64.len() { offset + chunk_size } else { b64.len() }
+        let more: u64 = if end < b64.len() { 1 } else { 0 }
+        if first {
+            out.push_str("\x1b_Ga=T,f=100,r=$rows,C=1,q=2,m=$more;")
+            first = false
+        } else {
+            out.push_str("\x1b_Gm=$more;")
+        }
+        out.push_str(b64[offset..end])
+        out.push_str("\x1b\\")
+        offset = end
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn supports_kitty_graphics() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) { return false }
+    if std.sys.Env.var("TMUX") is .Some(_) { return false }
+    if std.sys.Env.var("STY") is .Some(_) { return false }
+    if std.sys.Env.var("GHOSTTY_RESOURCES_DIR") is .Some(_) { return true }
+    if std.sys.Env.var("KITTY_WINDOW_ID") is .Some(_) { return true }
+    if std.sys.Env.var("TERM_PROGRAM") is .Some(tp) {
+        let l = to_ascii_lower(tp)
+        if l == "ghostty" || l == "kitty" || l == "wezterm" { return true }
+    }
+    if std.sys.Env.var("TERM") is .Some(t) {
+        let l = to_ascii_lower(t)
+        if l.contains("ghostty") || l.contains("kitty") { return true }
+    }
+    false
+}
+
+/// Render one frame of the procedural TrueColor half-block emblem + beveled RADSIM wordmark.
+pub fn render_halfblock_banner_frame(spec_phase: f32, reveal: f32, eye_glow: f32) -> str {
+    let ew: u64 = 14
+    let eh: u64 = 12
+    let out = ""
+    let rev = clamp01(reveal)
+
+    for row in 0..6u64 {
+        out.push("  ")
+        // 14x12 procedural emblem packed into 6 terminal rows via Unicode half-blocks
+        for col in 0..ew {
+            let u = ((col.to_f32() + 0.5) / ew.to_f32()) * 2.0 - 1.0
+            let v_top = (((row * 2).to_f32() + 0.5) / eh.to_f32()) * 2.0 - 1.0
+            let v_bot = (((row * 2 + 1).to_f32() + 0.5) / eh.to_f32()) * 2.0 - 1.0
+            let (tr, tg, tb, ta) = sample_emblem_pixel(u, v_top, spec_phase, eye_glow)
+            let (br, bg, bb, ba) = sample_emblem_pixel(u, v_bot, spec_phase, eye_glow)
+
+            // Apply spring reveal fade
+            let r1 = (tr.to_f32() * rev).to_u8()
+            let g1 = (tg.to_f32() * rev).to_u8()
+            let b1 = (tb.to_f32() * rev).to_u8()
+            let r2 = (br.to_f32() * rev).to_u8()
+            let g2 = (bg.to_f32() * rev).to_u8()
+            let b2 = (bb.to_f32() * rev).to_u8()
+
+            if ta > 0 && ba > 0 {
+                out.push("\x1b[38;2;$r1;$g1;${b1}m\x1b[48;2;$r2;$g2;${b2}m▀\x1b[0m")
+            } else if ta > 0 {
+                out.push("\x1b[38;2;$r1;$g1;${b1}m▀\x1b[0m")
+            } else if ba > 0 {
+                out.push("\x1b[38;2;$r2;$g2;${b2}m▄\x1b[0m")
+            } else {
+                out.push(" ")
+            }
+        }
+
+        // Gap + 6-row beveled RADSIM wordmark with cyan-to-violet gradient & specular highlight
+        out.push("   ")
+        let wm = WORDMARK_LINES[row]
+        let t_row = row.to_f32() / 5.0
+        let sweep = clamp01(1.0 - f32_abs(t_row - spec_phase) * 2.6) * 0.35
+        let wr = to_u8_rgb(clamp01((lerp_f32(0.32, 0.78, t_row) + sweep) * rev))
+        let wg = to_u8_rgb(clamp01((lerp_f32(0.86, 0.52, t_row) + sweep) * rev))
+        let wb = to_u8_rgb(clamp01((lerp_f32(0.98, 0.94, t_row) + sweep) * rev))
+        out.push("\x1b[38;2;$wr;$wg;${wb}m$wm\x1b[0m\n")
+    }
+    out
+}
+
+/// Play the procedural animated boot banner using pkg/motion springs and pkg/timeline timing.
+pub fn play_boot_banner(animate: bool, cfg: Config) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let is_tty = std.sys.Stdio.is_tty(1)
+    let fps = timeline.Fps(30u32)
+
+    if animate && is_tty {
+        try { std.sys.Stdio.write_out(HIDE_CURSOR)? } catch { std.sys.IoError { .. } => () }
+        let total_frames: u64 = 18
+        for f in 0..total_frames {
+            let t_ns = timeline.frame_to_ns(f, fps)
+            let t_sec = timeline.to_secs_f32(t_ns)
+            let u = f.to_f32() / (total_frames - 1).to_f32()
+            let spring_pose = motion.sample(motion.POP.enter, 0.0, 0.0, 1.0, t_sec)
+            let reveal = clamp01(spring_pose.x)
+            let spec = motion.ease_at(motion.Ease.glide(), u)
+            let eye = 0.45 + 0.55 * motion.ease_at(motion.Ease.snap(), u)
+            let frame = render_halfblock_banner_frame(spec, reveal, eye)
+
+            let buf = SYNC_BEGIN.clone()
+            if f > 0 {
+                buf.push("\x1b[6A\r")
+            }
+            buf.push(frame)
+            buf.push(SYNC_END)
+            try { std.sys.Stdio.write_out(buf)? } catch { std.sys.IoError { .. } => () }
+            std.sys.Clock.sleep(std.time.millis(28))
+        }
+        try { std.sys.Stdio.write_out(SHOW_CURSOR)? } catch { std.sys.IoError { .. } => () }
+    } else {
+        let frame = render_halfblock_banner_frame(0.55, 1.0, 1.0)
+        try { std.sys.Stdio.write_out(frame)? } catch { std.sys.IoError { .. } => () }
+    }
+
+    // Upgrade the emblem slot to a crisp procedural PNG via Kitty Graphics Protocol if supported
+    if supports_kitty_graphics() {
+        let png_res = try { render_emblem_png(128, 128, 0.55, 1.0)? } catch {
+            _ => [],
+        }
+        if !png_res.is_empty() {
+            let kseq = build_kitty_graphics_seq(png_res, 6)
+            if !kseq.is_empty() {
+                let overlay = "\x1b[6A\r\x1b[2C$kseq\x1b[6B\r"
+                try { std.sys.Stdio.write_out(overlay)? } catch { std.sys.IoError { .. } => () }
+            }
+        }
+    }
+
+    let mode_tag = if cfg.safe_mode { "safe" } else { "direct" }
+    let stream_tag = if cfg.stream { "stream" } else { "batch" }
+    let sub = "  \x1b[38;2;105;197;244m●\x1b[0m RadSim Blood \x1b[1mv$VERSION\x1b[0m  \x1b[2m│\x1b[0m  ${cfg.provider.as_str()} / \x1b[36m${cfg.model}\x1b[0m  \x1b[2m│\x1b[0m  $mode_tag · $stream_tag\n\n"
+    try { std.sys.Stdio.write_out(sub)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Compact header for --quiet mode.
+pub fn print_compact_header(cfg: Config) needs { std.sys.Stdio } {
+    let mode_tag = if cfg.safe_mode { "safe" } else { "direct" }
+    let line = "\x1b[38;2;72;224;252m◆\x1b[0m \x1b[1mradsim-blood\x1b[0m v$VERSION · ${cfg.provider.as_str()}/${cfg.model} ($mode_tag)\n"
+    try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// TrueColor gradient progress bar.
+pub fn render_progress_bar(ratio: f32, width: u64) -> str {
+    let r = clamp01(ratio)
+    let filled = (r * width.to_f32() + 0.5).to_u64()
+    let out = "["
+    for i in 0..width {
+        if i < filled {
+            let t = if width > 1 { i.to_f32() / (width - 1).to_f32() } else { 0.0 }
+            let cr = to_u8_rgb(lerp_f32(0.28, 0.78, t))
+            let cg = to_u8_rgb(lerp_f32(0.88, 0.50, t))
+            let cb = to_u8_rgb(lerp_f32(0.99, 0.94, t))
+            out.push("\x1b[38;2;$cr;$cg;${cb}m█\x1b[0m")
+        } else {
+            out.push("\x1b[2m░\x1b[0m")
+        }
+    }
+    let pct = (r * 100.0 + 0.5).to_u64()
+    out.push("] $pct%")
+    out
+}
+
+/// Unicode sparkline (`▁▂▃▄▅▆▇█`) for token usage or turn latency history.
+pub fn render_sparkline(values: [u64]) -> str {
+    if values.is_empty() { return "" }
+    let blocks: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let max_v: u64 = 1
+    for v in values {
+        if v > max_v { max_v = v }
+    }
+    let out = "\x1b[38;2;72;224;252m"
+    for v in values {
+        let idx = (v * 7) / max_v
+        let clamped = if idx > 7 { 7 } else { idx }
+        out.push(blocks[clamped])
+    }
+    out.push("\x1b[0m")
+    out
+}
+
+/// Token usage meter with progress bar + sparkline.
+pub fn render_usage_meter(input_tokens: u64, output_tokens: u64, history: [u64]) -> str {
+    let total = input_tokens + output_tokens
+    let ratio = clamp01(total.to_f32() / 128000.0)
+    let bar = render_progress_bar(ratio, 18)
+    let spark = if history.is_empty() { "" } else { "  ${render_sparkline(history)}" }
+    "  \x1b[2mtokens:\x1b[0m in=$input_tokens out=$output_tokens total=$total  $bar$spark"
+}
+
+/// Motion-eased spinner glyph for active tool/API work.
+pub fn spinner_frame(tick: u64) -> str {
+    let frames: [str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
+    let u = (tick % 16).to_f32() / 16.0
+    let eased = motion.ease_at(motion.Ease.glide(), u)
+    let idx = ((eased * 8.0).to_u64()) % 8
+    "\x1b[38;2;72;224;252m${frames[idx]}\x1b[0m"
+}
+
+/// Box-drawn live task/activity panel.
+pub fn render_task_panel(todos: [TodoItem]) -> str {
+    if todos.is_empty() {
+        return "  \x1b[2m╭─ Tasks ─────────────────────────╮\x1b[0m\n  \x1b[2m│ (no active tasks)               │\x1b[0m\n  \x1b[2m╰─────────────────────────────────╯\x1b[0m\n"
+    }
+    let done: u64 = 0
+    for t in todos {
+        if t.status == "completed" { done += 1 }
+    }
+    let ratio = done.to_f32() / todos.len().to_f32()
+    let out = "  \x1b[36m╭─ Tasks ($done/${todos.len()}) ${render_progress_bar(ratio, 12)}\x1b[0m\n"
+    for t in todos {
+        let icon = if t.status == "completed" {
+            "\x1b[32m✓\x1b[0m"
+        } else if t.status == "in_progress" {
+            "\x1b[36m▶\x1b[0m"
+        } else {
+            "\x1b[2m○\x1b[0m"
+        }
+        out.push("  \x1b[36m│\x1b[0m $icon ${t.id}. ${t.description}\n")
+    }
+    out.push("  \x1b[36m╰────────────────────────────────────────\x1b[0m\n")
+    out
+}
+
+/// Build a deterministic scene_plan.json in the style of the Blood -> Blender/Baku/Bloodshot pipeline.
+pub fn build_scene_plan_json(total_frames: u64, fps_val: u32) -> str {
+    let fps = timeline.Fps(30u32)
+    let b = std.bytes.Bytes.with_capacity(8192)
+    b.push_str("{\n")
+    b.push_str("  \"version\": 1,\n")
+    b.push_str("  \"generator\": \"radsim-blood $VERSION\",\n")
+    b.push_str("  \"fps\": $fps_val,\n")
+    b.push_str("  \"total_frames\": $total_frames,\n")
+    b.push_str("  \"zones\": [\n")
+    b.push_str("    {\"id\": 0, \"name\": \"obsidian_prism_emblem\", \"x\": 0.0}\n")
+    b.push_str("  ],\n")
+    b.push_str("  \"beats\": [\n")
+    b.push_str("    {\"index\": 0, \"id\": \"emblem_reveal\", \"zone\": 0, \"start_frame\": 0, \"end_frame\": ${total_frames / 2}},\n")
+    b.push_str("    {\"index\": 1, \"id\": \"specular_sweep\", \"zone\": 0, \"start_frame\": ${total_frames / 2}, \"end_frame\": $total_frames}\n")
+    b.push_str("  ],\n")
+    b.push_str("  \"frames\": [\n")
+
+    for f in 0..total_frames {
+        let t_ns = timeline.frame_to_ns(f, fps)
+        let t_sec = timeline.to_secs_f32(t_ns)
+        let u = if total_frames > 1 { f.to_f32() / (total_frames - 1).to_f32() } else { 1.0 }
+        let spring = motion.sample(motion.POP.enter, 0.0, 0.0, 1.0, t_sec)
+        let reveal = clamp01(spring.x)
+        let spec = motion.ease_at(motion.Ease.glide(), u)
+        let eye = 0.35 + 0.65 * motion.ease_at(motion.Ease.snap(), u)
+        let cam_y = -4.2 + reveal * 0.9
+        let cam_z = 0.25 + (1.0 - reveal) * 0.45
+        let beat = if f < total_frames / 2 { 0u64 } else { 1u64 }
+        let comma = if f + 1 < total_frames { "," } else { "" }
+
+        b.push_str("    {\"frame\": $f, \"t_ns\": $t_ns, \"beat\": $beat, \"zone\": 0, ")
+        b.push_str("\"pos\": [0.0, $cam_y, $cam_z], \"target\": [0.0, 0.0, 0.0], ")
+        b.push_str("\"roll_deg\": 0.0, \"focal_mm\": 60.0, \"fstop\": 2.8, \"focus_dist\": 3.4, ")
+        b.push_str("\"exposure\": 0.15, \"vol_density\": 0.018, ")
+        b.push_str("\"reveal\": $reveal, \"specular_phase\": $spec, \"eye_glow\": $eye}$comma\n")
+    }
+
+    b.push_str("  ]\n}\n")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn pad4(n: u64) -> str {
+    if n < 10 { "000$n" }
+    else if n < 100 { "00$n" }
+    else if n < 1000 { "0$n" }
+    else { "$n" }
+}
+
+/// Export --render-logo <file.png|file.svg>.
+pub fn run_render_logo(out_path: str) -> ToolResult needs { std.sys.Fs } {
+    let lower = to_ascii_lower(out_path)
+    if lower.ends_with(".svg") {
+        let svg = render_emblem_svg(512, 0.55)
+        try { std.sys.write_text(out_path, svg)? } catch {
+            std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write SVG: $out_path" },
+        }
+        return ToolResult { ok: true, output: "Rendered SVG logo (${svg.len()} bytes) to $out_path" }
+    }
+    let png = try { render_emblem_png(256, 256, 0.55, 1.0)? } catch {
+        _ => return ToolResult { ok: false, output: "PNG encoding failed" },
+    }
+    let n = png.len()
+    try { std.sys.Fs.write(out_path, png)? } catch {
+        std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write PNG: $out_path" },
+    }
+    ToolResult { ok: true, output: "Rendered 256x256 PNG logo ($n bytes) to $out_path" }
+}
+
+/// Export --export-scene <dir>: animated PNG frames, emblem.svg, scene_plan.json, and optional MP4 via ffmpeg.
+pub fn run_export_scene(out_dir: str) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let frames_dir = std.path.join(out_dir, "frames")
+    try { std.sys.Fs.make_dir_all(frames_dir)? } catch {
+        std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to create directory: $frames_dir" },
+    }
+
+    let total_frames: u64 = 30
+    let fps = timeline.Fps(30u32)
+
+    // 1. Render 30 deterministic 256x256 RGBA8 frames via Blood motion + timeline + image.png_encode
+    for f in 0..total_frames {
+        let t_ns = timeline.frame_to_ns(f, fps)
+        let t_sec = timeline.to_secs_f32(t_ns)
+        let u = f.to_f32() / (total_frames - 1).to_f32()
+        let spring = motion.sample(motion.POP.enter, 0.0, 0.0, 1.0, t_sec)
+        let _reveal = clamp01(spring.x)
+        let spec = motion.ease_at(motion.Ease.glide(), u)
+        let eye = 0.35 + 0.65 * motion.ease_at(motion.Ease.snap(), u)
+        let png = try { render_emblem_png(256, 256, spec, eye)? } catch {
+            _ => return ToolResult { ok: false, output: "Failed to encode frame $f" },
+        }
+        let fp = std.path.join(frames_dir, "frame_${pad4(f)}.png")
+        try { std.sys.Fs.write(fp, png)? } catch {
+            std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write $fp" },
+        }
+    }
+
+    // 2. Write emblem.svg
+    let svg_path = std.path.join(out_dir, "emblem.svg")
+    let svg = render_emblem_svg(512, 0.55)
+    try { std.sys.write_text(svg_path, svg)? } catch {
+        std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write $svg_path" },
+    }
+
+    // 3. Write deterministic scene_plan.json
+    let plan_path = std.path.join(out_dir, "scene_plan.json")
+    let plan = build_scene_plan_json(total_frames, 30)
+    try { std.sys.write_text(plan_path, plan)? } catch {
+        std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write $plan_path" },
+    }
+
+    // 4. Encode MP4 via /usr/bin/ffmpeg if available
+    let mp4_note = " (ffmpeg not found; skipped MP4)"
+    let has_ffmpeg = try { std.sys.Fs.exists("/usr/bin/ffmpeg")? } catch { std.sys.IoError { .. } => false }
+    if has_ffmpeg {
+        let mp4_path = std.path.join(out_dir, "radsim_emblem.mp4")
+        let pattern = std.path.join(frames_dir, "frame_%04d.png")
+        let ff_res = run_cmd_capture(
+            "/usr/bin/ffmpeg",
+            ["-y", "-framerate", "30", "-i", pattern, "-c:v", "libx264", "-pix_fmt", "yuv420p", mp4_path],
+            "",
+            30,
+        )
+        if ff_res.ok {
+            mp4_note = ", radsim_emblem.mp4"
+        } else {
+            mp4_note = " (ffmpeg encode failed)"
+        }
+    }
+
+    ToolResult {
+        ok: true,
+        output: "Exported scene to $out_dir: $total_frames PNG frames, emblem.svg, scene_plan.json$mp4_note",
+    }
+}

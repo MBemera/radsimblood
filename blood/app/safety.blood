@@ -1,0 +1,478 @@
+namespace radsim_blood
+
+pub struct SafetyVerdict {
+    pub allowed: bool
+    pub reason: str = ""
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_sp = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if is_sp {
+            if !prev_space && !out.is_empty() {
+                out.push_byte(' ')
+            }
+            prev_space = true
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let res = out.to_str() catch { std.Malformed { .. } => s.clone() }
+    res.trim()
+}
+
+/// Check whether a shell command is catastrophically dangerous and must always be blocked.
+pub fn check_shell_command(command: str) -> SafetyVerdict {
+    let trimmed = command.trim()
+    if trimmed.is_empty() {
+        return SafetyVerdict { allowed: false, reason: "BLOCKED: Empty command" }
+    }
+    let norm = to_ascii_lower(collapse_spaces(trimmed))
+
+    // Exact or prefix-catastrophic commands
+    let blocked_exact: Vec<str> = [
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -fr /",
+        "rm -fr /*",
+        "rm -rf --no-preserve-root /",
+        "shutdown",
+        "reboot",
+        "halt",
+        "poweroff",
+        "init 0",
+        "init 6",
+        ":(){ :|:& };:",
+    ]
+    for exact in blocked_exact {
+        if norm == exact {
+            return SafetyVerdict {
+                allowed: false,
+                reason: "BLOCKED: '$trimmed' is a catastrophic command blocked at all security levels",
+            }
+        }
+    }
+
+    // Substring catastrophic patterns (mirrors radsim/tools/command_policy.py)
+    let blocked_patterns: Vec<str> = [
+        "rm -rf / ",
+        "rm -rf /*",
+        "rm -fr / ",
+        "rm -fr /*",
+        "rm -rf --no-preserve-root",
+        "mkfs.",
+        ":(){ :|:& };:",
+        "dd if=/dev/zero of=/dev/",
+        "dd if=/dev/random of=/dev/",
+        "dd if=/dev/urandom of=/dev/",
+        "chmod -r 777 /",
+        "> /dev/sda",
+        "> /dev/nvme",
+        ">/dev/sda",
+        ">/dev/nvme",
+    ]
+    for pat in blocked_patterns {
+        if norm.contains(pat) {
+            return SafetyVerdict {
+                allowed: false,
+                reason: "BLOCKED: Command matches catastrophic pattern '$pat'",
+            }
+        }
+    }
+
+    // Trailing "rm -rf /" or "rm -fr /" at end of a chained command
+    if norm.ends_with(" rm -rf /") || norm.ends_with(";rm -rf /") || norm.ends_with("&&rm -rf /")
+        || norm.ends_with(" rm -fr /") || norm.ends_with(";rm -fr /") || norm.ends_with("&&rm -fr /") {
+        return SafetyVerdict {
+            allowed: false,
+            reason: "BLOCKED: Command contains catastrophic root deletion",
+        }
+    }
+
+    SafetyVerdict { allowed: true }
+}
+
+/// Expand a leading `~` or `~/` using `home_dir`.
+pub fn expand_home(path: str, home_dir: Option<str>) -> str {
+    let trimmed = path.trim()
+    if home_dir is .Some(home) {
+        if !home.is_empty() {
+            if trimmed == "~" {
+                return home.clone()
+            }
+            if trimmed.starts_with("~/") {
+                return std.path.join(home, trimmed[2..].clone())
+            }
+        }
+    }
+    trimmed.clone()
+}
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+priv fn split_path_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            if i > start {
+                segs.push(path[start..i].clone())
+            }
+            start = i + 1
+        }
+    }
+    if start < path.len() {
+        segs.push(path[start..].clone())
+    }
+    segs
+}
+
+priv fn path_basename(path: str) -> str {
+    let trimmed = strip_trailing_slashes(path)
+    let segs = split_path_segments(trimmed)
+    if segs.is_empty() { return "" }
+    segs[segs.len() - 1].clone()
+}
+
+priv fn resolve_existing_prefix(abs_path: str) -> str needs { std.sys.Fs } {
+    let cur = strip_trailing_slashes(abs_path)
+    let tail: Vec<str> = []
+    loop (steps: u64 = 0) {
+        if steps > 128 || cur.is_empty() { break }
+        let res = try { std.sys.Fs.resolve(cur)? } catch {
+            std.sys.IoError { .. } => "",
+        }
+        if !res.is_empty() {
+            let joined = res
+            let k = tail.len()
+            while k > 0 {
+                k -= 1
+                joined = std.path.join(joined, tail[k])
+            }
+            return std.path.normalize(joined)
+        }
+        if cur == "/" { break }
+        // Split off the last segment
+        let slash_opt: Option<u64> = .None
+        let idx = cur.len()
+        while idx > 0 {
+            idx -= 1
+            if cur.byte(idx) == '/' {
+                slash_opt = .Some(idx)
+                break
+            }
+        }
+        let .Some(slash) = slash_opt else { break }
+        let seg = cur[slash + 1..].clone()
+        if !seg.is_empty() {
+            tail.push(move seg)
+        }
+        if slash == 0 {
+            cur = "/"
+        } else {
+            cur = cur[0..slash].clone()
+        }
+        continue(steps + 1)
+    }
+    ""
+}
+
+/// Resolve a path to its canonical form (expanding `~`, symlinks, and `..`).
+/// Works for both existing paths and not-yet-created paths by resolving the
+/// deepest existing ancestor and normalizing the remaining tail.
+pub fn canonicalize_path(raw_path: str, home_dir: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() { return "" }
+    let expanded = expand_home(trimmed, home_dir)
+
+    // Fast path: path exists, OS resolves all symlinks and `..`
+    let resolved = try { std.sys.Fs.resolve(expanded)? } catch {
+        std.sys.IoError { .. } => "",
+    }
+    if !resolved.is_empty() {
+        return resolved
+    }
+
+    // Anchor relative paths to resolved CWD
+    let abs = if expanded.starts_with("/") {
+        expanded.clone()
+    } else {
+        let cwd = try { std.sys.Fs.resolve(".")? } catch {
+            std.sys.IoError { .. } => std.sys.Env.var("PWD") ?? ".",
+        }
+        std.path.join(cwd, expanded)
+    }
+
+    let walked = resolve_existing_prefix(abs)
+    if !walked.is_empty() {
+        return walked
+    }
+    let norm_abs = std.path.normalize(abs)
+    let walked_norm = resolve_existing_prefix(norm_abs)
+    if !walked_norm.is_empty() {
+        return walked_norm
+    }
+    norm_abs
+}
+
+/// Return true if `path` is equal to `dir` or strictly inside `dir`.
+pub fn is_under_dir(path: str, dir: str) -> bool {
+    let p = strip_trailing_slashes(std.path.normalize(path))
+    let d = strip_trailing_slashes(std.path.normalize(dir))
+    if d.is_empty() || p.is_empty() { return false }
+    if d == "/" { return p.starts_with("/") }
+    if p == d { return true }
+    p.starts_with("$d/")
+}
+
+/// Return true if a directory name is a credential/key directory (mirrors radsim/tools/validation.py).
+pub fn is_secret_dir_name(name: str) -> bool {
+    let lower = to_ascii_lower(name)
+    lower == ".ssh" || lower == ".aws" || lower == ".gnupg"
+        || lower == ".kube" || lower == ".docker" || lower == ".gcloud"
+}
+
+priv fn check_secret_candidate(candidate: str) -> SafetyVerdict {
+    if candidate.is_empty() { return SafetyVerdict { allowed: true } }
+    let norm = std.path.normalize(candidate)
+    let base = path_basename(norm)
+    let base_lower = to_ascii_lower(base)
+
+    // Mirrors SECRET_READ_FILE_GLOBS in radsim/tools/validation.py
+    let file_globs: Vec<str> = [
+        ".env",
+        ".env.*",
+        "*.env",
+        "id_rsa*",
+        "id_dsa*",
+        "id_ecdsa*",
+        "id_ed25519*",
+        "*.pem",
+        "*.key",
+        "*.pfx",
+        "*.p12",
+        "*.keystore",
+        "*.jks",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+        "credentials",
+        "credentials.json",
+        "secrets.json",
+        "service-account*.json",
+    ]
+    if !base_lower.is_empty() {
+        for g in file_globs {
+            if glob_match(g, base_lower) {
+                return SafetyVerdict {
+                    allowed: false,
+                    reason: "secret file ($base)",
+                }
+            }
+        }
+    }
+
+    // Mirrors SECRET_READ_DIR_NAMES in radsim/tools/validation.py
+    let segs = split_path_segments(norm)
+    for seg in segs {
+        if is_secret_dir_name(seg) {
+            return SafetyVerdict {
+                allowed: false,
+                reason: "secret directory ($seg/)",
+            }
+        }
+    }
+
+    SafetyVerdict { allowed: true }
+}
+
+/// Check whether a raw or canonical path targets secret material.
+pub fn check_secret_read_path(raw_path: str, canonical_path: str) -> SafetyVerdict {
+    if !canonical_path.is_empty() {
+        let v = check_secret_candidate(canonical_path)
+        if !v.allowed { return v }
+    }
+    check_secret_candidate(raw_path)
+}
+
+/// Canonicalize `file_path` and check whether it targets secret material.
+pub fn check_secret_read_canonical(file_path: str, home_dir: Option<str>) -> (str, SafetyVerdict) needs { std.sys.Fs, std.sys.Env } {
+    let expanded = expand_home(file_path.trim(), home_dir)
+    let canonical = canonicalize_path(file_path, home_dir)
+    let verdict = check_secret_read_path(expanded, canonical)
+    (canonical, verdict)
+}
+
+/// Require an explicit, non-bypassable terminal confirmation before reading secret material.
+/// Never bypassed by `--yes` or direct mode. In `--print` mode or when stdin is not a TTY,
+/// refuses immediately and returns an error verdict for the model.
+pub fn confirm_protected_read(targets_summary: str, reason: str, cfg: Config) -> SafetyVerdict needs { std.sys.Stdio } {
+    if cfg.print_mode || !std.sys.Stdio.is_tty(0) {
+        return SafetyVerdict {
+            allowed: false,
+            reason: "STOPPED: Refused reading protected/secret file ($targets_summary: $reason) in non-interactive mode (no TTY). Do NOT retry.",
+        }
+    }
+    try {
+        std.sys.Stdio.write_out("\x1b[33m[protected-read]\x1b[0m Protected read: this file holds secrets ($reason) and its contents would be sent to the model provider.\nRead protected file(s) and disclose contents to the provider?\n  $targets_summary [y/N] ")?
+    } catch {
+        std.sys.IoError { .. } => {
+            return SafetyVerdict {
+                allowed: false,
+                reason: "STOPPED: Could not prompt for protected/secret file read ($targets_summary). Do NOT retry.",
+            }
+        },
+    }
+    let line = read_stdin_line()
+    let ans = to_ascii_lower(line.trim())
+    if ans == "y" || ans == "yes" {
+        return SafetyVerdict { allowed: true }
+    }
+    SafetyVerdict {
+        allowed: false,
+        reason: "STOPPED: User rejected reading protected/secret file ($targets_summary). Do NOT retry.",
+    }
+}
+
+/// Pure path-write check given raw and canonical paths plus optional canonical `~/.radsim` dir.
+/// Always blocks writes/edits/deletes/renames anywhere under `~/.radsim`.
+/// In safe_mode, also blocks DANGEROUS_PATTERNS.
+pub fn check_write_path_resolved(
+    raw_path: str,
+    canonical_path: str,
+    safe_mode: bool,
+    home_dir: Option<str>,
+    canonical_radsim_dir: Option<str>,
+) -> SafetyVerdict {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() {
+        return SafetyVerdict { allowed: false, reason: "BLOCKED: Empty file path" }
+    }
+    let expanded = expand_home(trimmed, home_dir)
+    let norm_raw = std.path.normalize(expanded)
+    let norm_canon = if canonical_path.is_empty() { norm_raw.clone() } else { std.path.normalize(canonical_path) }
+
+    // Always block writes anywhere inside ~/.radsim (mirrors is_protected_path in radsim/tools/validation.py)
+    if is_under_dir(norm_raw, "~/.radsim") || is_under_dir(norm_canon, "~/.radsim") {
+        return SafetyVerdict {
+            allowed: false,
+            reason: "BLOCKED: RadSim settings and credentials (~/.radsim) are controlled by the user",
+        }
+    }
+    if home_dir is .Some(home) {
+        if !home.is_empty() {
+            let radsim_dir = std.path.normalize(std.path.join(home, ".radsim"))
+            if is_under_dir(norm_raw, radsim_dir) || is_under_dir(norm_canon, radsim_dir) {
+                return SafetyVerdict {
+                    allowed: false,
+                    reason: "BLOCKED: RadSim settings and credentials (~/.radsim) are controlled by the user",
+                }
+            }
+        }
+    }
+    if canonical_radsim_dir is .Some(cradsim) {
+        if !cradsim.is_empty() {
+            if is_under_dir(norm_raw, cradsim) || is_under_dir(norm_canon, cradsim) {
+                return SafetyVerdict {
+                    allowed: false,
+                    reason: "BLOCKED: RadSim settings and credentials (~/.radsim) are controlled by the user",
+                }
+            }
+        }
+    }
+
+    if !safe_mode {
+        return SafetyVerdict { allowed: true }
+    }
+
+    let dangerous: Vec<str> = [
+        ".env",
+        "credentials",
+        "secrets",
+        ".git/config",
+        "id_rsa",
+        "id_ed25519",
+        ".pem",
+        "password",
+    ]
+    let lower_raw = to_ascii_lower(norm_raw)
+    let lower_canon = to_ascii_lower(norm_canon)
+    for pat in dangerous {
+        if lower_raw.contains(pat) || lower_canon.contains(pat) {
+            return SafetyVerdict {
+                allowed: false,
+                reason: "BLOCKED (safe mode): Cannot write to files matching '$pat'",
+            }
+        }
+    }
+
+    SafetyVerdict { allowed: true }
+}
+
+/// Pure check if a file path is safe to write (without filesystem symlink resolution).
+/// Always blocks writes anywhere under ~/.radsim; in safe_mode also blocks DANGEROUS_PATTERNS.
+pub fn check_write_path(file_path: str, safe_mode: bool, home_dir: Option<str>) -> SafetyVerdict {
+    check_write_path_resolved(file_path, "", safe_mode, home_dir, .None)
+}
+
+/// Canonical filesystem-backed check if a file path is safe to write/edit/delete/rename.
+/// Resolves symlinks and `..` before checking `~/.radsim` and safe-mode patterns.
+pub fn check_write_path_canonical(file_path: str, safe_mode: bool, home_dir: Option<str>) -> SafetyVerdict needs { std.sys.Fs, std.sys.Env } {
+    let canonical = canonicalize_path(file_path, home_dir)
+    let canonical_radsim: Option<str> = if home_dir is .Some(home) {
+        if !home.is_empty() {
+            .Some(canonicalize_path(std.path.join(home, ".radsim"), home_dir))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    check_write_path_resolved(file_path, canonical, safe_mode, home_dir, canonical_radsim)
+}
+
+/// Prompt the user for y/N confirmation when safe mode is active and --yes is not set.
+pub fn confirm_safe_action(summary: str, cfg: Config) -> bool needs { std.sys.Stdio } {
+    if !cfg.safe_mode || cfg.auto_confirm {
+        return true
+    }
+    try {
+        std.sys.Stdio.write_out("\x1b[33m[safe-mode]\x1b[0m Allow: $summary? [y/N] ")?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let line = read_stdin_line()
+    let ans = to_ascii_lower(line.trim())
+    ans == "y" || ans == "yes"
+}
+
+pub fn read_stdin_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let one = std.bytes.Bytes.with_capacity(1)
+    loop (done: bool = false) {
+        if done { break }
+        one.clear()
+        let n = try { std.sys.Stdio.read_in_max(mut one, 1)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 { break }
+        let b = one.view_of()[0]
+        if b == '\n' { break }
+        if b != '\r' {
+            buf.push_byte(b)
+        }
+        continue(false)
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}

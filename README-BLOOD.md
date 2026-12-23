@@ -1,0 +1,147 @@
+# radsim-blood
+
+Native Blood (`0.0.19`) rewrite of Matthew Bright's **RadSim** terminal coding agent.
+
+The original Python implementation (`radsim/`, v1.8.0) is kept untouched as the reference implementation. All Blood sources live under [`blood/`](blood/), with vendored Blood libraries in [`blood/lib/`](blood/lib/) and the release build script at [`build.sh`](build.sh).
+
+## Quick Start
+
+### Prerequisites
+- Blood `0.0.19` at `/home/box/.blood/bin/blood` and LLD linker wrapper `/home/box/.blood/bin/blood-cc-lld`
+- Optional: `/usr/bin/ffmpeg` for MP4 encoding in `--export-scene`
+
+### Build & Test
+
+```sh
+export PATH=/home/box/.blood/bin:$PATH
+export BLOOD_CC=/home/box/.blood/bin/blood-cc-lld
+
+# Build optimized, stripped release binary -> blood/bin/radsim-blood
+./build.sh
+
+# Run Blood unit tests, typecheck, and lint
+cd blood
+blood test app/radsim_tests.blood
+blood check app/
+blood lint app/
+```
+
+### Run
+
+```sh
+# Interactive REPL (OpenRouter default, reads OPENROUTER_API_KEY / RADSIM_API_KEY / ~/.radsim/.env)
+./blood/bin/radsim-blood
+
+# Non-interactive single-shot mode
+./blood/bin/radsim-blood --print --yes "Explain the layout of this repo"
+
+# Select provider and model
+./blood/bin/radsim-blood --provider claude --model claude-sonnet-4-6 "Fix the failing test"
+./blood/bin/radsim-blood --provider openai --model gpt-5.4 --print "Summarize git status"
+./blood/bin/radsim-blood --list-models glm
+
+# Local OpenAI-compatible server / vLLM / mock server
+RADSIM_BASE_URL=http://127.0.0.1:18923/v1 ./blood/bin/radsim-blood --print --yes "Inspect RADSIM_SYSTEM_PROMPT.txt"
+
+# Graphics & procedural scene export
+./blood/bin/radsim-blood --preview-banner
+./blood/bin/radsim-blood --render-logo /tmp/radsim-logo.png
+./blood/bin/radsim-blood --render-logo /tmp/radsim-logo.svg
+./blood/bin/radsim-blood --export-scene /tmp/radsim-scene
+```
+
+## Measured Comparison: Python RadSim vs radsim-blood
+
+All numbers below were measured on this Linux x86-64 box on 23 December 2026 (Melbourne time).
+The Python baseline is the original RadSim 1.8.0 installed from its wheel into a fresh virtualenv
+(`/workspace/radsim-core-venv`, core dependencies only). Timings are medians; startup uses 15 runs
+and the end-to-end run uses 10 runs. Peak memory is the median of `ru_maxrss` from `os.wait4`.
+
+| Metric | Python RadSim 1.8.0 | radsim-blood (Blood 0.0.19) |
+|---|---|---|
+| Installed size | 70,254,826 bytes site-packages (core deps), plus a system Python 3.13 (25,554,826 bytes stdlib + 6,832,784 bytes interpreter); wheel alone 665,757 bytes | 2,501,088 bytes single binary, linked only against libc |
+| `--version` wall time | 125.8 ms | 0.8 ms |
+| `--help` wall time | 122.8 ms | 0.8 ms |
+| Peak RSS, `--version` | 30,216 KB | 12,520 KB |
+| End-to-end mock run (local OpenAI-compatible server, 7 tool calls, `--print --yes`) | 1,700.3 ms | 5.9 ms |
+| Same, `--no-stream` | 1,676.7 ms | 5.7 ms |
+| Peak RSS, end-to-end mock run | 111,440 KB | 12,520 KB |
+| Test suite | `pytest`: 3,219 passed, 120 skipped | `blood test`: 21 passed, 0 failed |
+
+The end-to-end mock replies instantly over loopback HTTP, so it measures the agent's own overhead
+(startup, request building, tool execution, rendering), not model latency. The Python run used the
+`runpod` provider with `RUNPOD_BASE_URL` pointing at the mock, because that is the original's
+supported way to target a local OpenAI-compatible endpoint. The Blood run used `RADSIM_BASE_URL`.
+
+Build: `./build.sh` = `blood build --release --opt z --lto thin` followed by `strip -s`.
+`blood check` passes. `blood lint app/` exits 1 with non-fatal warnings only (see caveats).
+
+## Feature Parity
+
+### Ported (working in `radsim-blood`)
+- **CLI flags:** positional `[prompt]`, `--version`/`-v`, `--help`/`-h`, `--provider`/`-p`, `--model`/`-m`, `--api-key`/`-k`, `--print`, `--yes`/`-y`, `--safe`/`--confirm`, `--direct`/`--yolo`, `--no-stream`, `--list-models [SEARCH]`, `--continue`/`-c`, `--session <ID|PATH>`, `--quiet`/`-q`, `--banner`, `--preview-banner`, `--context-file`, `--no-context-files`/`-nc`, `--verbose`/`-V`, plus `--render-logo <PATH>` and `--export-scene <DIR>`.
+- **Providers & Auth:** OpenAI-compatible `/chat/completions` for **OpenRouter** (default `https://openrouter.ai/api/v1`), **OpenAI** (`https://api.openai.com/v1`), and **RunPod/vLLM** (`RUNPOD_BASE_URL` / `RADSIM_BASE_URL`); **Anthropic Messages API** (`/v1/messages`) for `claude`. Key lookup follows `--api-key` -> `RADSIM_API_KEY` -> provider env var (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `RUNPOD_API_KEY`) -> `~/.radsim/.env`.
+- **Agent Loop & Streaming:** Multi-turn tool-calling loop with SSE (`text/event-stream`) and non-streaming JSON parsers for both OpenAI-compatible and Anthropic formats, plus system prompt (`RADSIM_BASE_SYSTEM_PROMPT`) and provenance-wrapped context file loading (`AGENTS.md`, `CLAUDE.md`, `RADSIM.md`, `~/.agents/AGENTS.md`, `--context-file`).
+- **Core Tools (17):** `read_file`, `read_many_files`, `write_file`, `replace_in_file`, `multi_edit`, `list_directory`, `create_directory`, `glob_files`, `grep_search` (real regular expressions via vendored pure-Blood `pkg/regex`, plus `file_pattern` glob filtering, `ignore_case`, `context_lines`, and `output_mode`), `search_files`, `run_shell_command`, `git_status`, `git_diff`, `git_log`, `todo_read`, `todo_write`, `submit_completion`.
+- **Safety Guardrails:** Catastrophic shell command blocking (`rm -rf /`, `rm -rf /*`, `mkfs.*`, `dd of=/dev/*`, fork bomb, `chmod -R 777 /`, `> /dev/sda`, `shutdown`/`reboot`); canonical-path secret-read protection on `read_file` and `read_many_files` (`.env`, `.env.*`, `*.env`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.keystore`, `*.jks`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials`, `credentials.json`, `secrets.json`, `service-account*.json`, and files under `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/`.gcloud`) requiring explicit non-bypassable terminal confirmation even with `--yes` and refusing in `--print` / non-TTY mode; secret-file skipping in `glob_files`, `grep_search`, and `search_files`; unconditional canonical-path write/edit/mkdir protection anywhere under `~/.radsim`; `--safe` secret-pattern blocking and interactive `[y/N]` confirmation prompts.
+- **Interactive REPL & Sessions:** Slash commands (`/help`, `/exit`, `/quit`, `/clear`, `/model [ID]`, `/tools`, `/cost`, `/usage`, `/tasks`, `/banner`, `/save`), plus JSON session persistence in `~/.radsim/sessions/` for `--continue` and `--session`.
+
+### Partial
+- **SSE Streaming Transport:** SSE response bodies (`data: {...}\n\n` ... `data: [DONE]`) are parsed with full delta assembly for text and tool calls over `http.ClientFetch` (buffered HTTP/1.1 response body); incremental token-by-token live stdout flushing via `http.HttpStream` is not yet wired.
+- **Session Format:** Saves and loads clean JSON (`id`, `provider`, `model`, `cwd`, `messages`) in `~/.radsim/sessions/`, compatible in structure with RadSim sessions but without full metadata/branching fields.
+
+### Not Ported
+- Browser automation (`browser_open`/`click`/`type`/`screenshot`), Telegram integration, MCP client, ChatGPT Codex OAuth subscription flow, interactive onboarding wizard, sub-agent spawning, `repo_map` tree-sitter indexing, `apply_patch`, `web_fetch`/`http_request` tools, Omarchy desktop launcher, macOS seatbelt sandbox, and custom hot-loaded Python tools.
+
+## Graphical Features (Blood Native)
+
+Built using vendored pure-Blood packages (`motion`, `timeline`, `image`, `diff`) with zero external image libraries:
+
+1. **Procedural Cloaked Prism Emblem (`blood/app/graphics.blood`):**
+   - Pure-Blood RGBA8 rasterizer computing the faceted cyan-to-violet origami hood, obsidian visor, glowing cyan eyes with radial bloom, and a brushed-metal diagonal specular sweep.
+   - Encoded on the fly with `image.png_encode` and displayed via the **Kitty Graphics Protocol** (`\x1b_Ga=T,f=100,...`) on Ghostty, Kitty, and WezTerm.
+   - Automatic **24-bit TrueColor half-block (`▀`/`▄`/`█`)** fallback paired with the 6-row beveled `RADSIM` wordmark on all other terminals.
+2. **Spring & Timeline Boot Animation:**
+   - Uses `timeline.frame_to_ns(f, timeline.Fps(30u32))` for drift-free frame timestamps and `motion.sample(motion.POP.enter, ...)` + `motion.ease_at(motion.Ease.glide(), ...)` for reveal, eye pulse, and specular sweep, wrapped in DEC 2026 Synchronized Output (`\x1b[?2026h ... \x1b[?2026l`).
+3. **Graphical Terminal Status & Diffs:**
+   - Colored unified diffs on file edits (`write_file`, `replace_in_file`, `multi_edit`) via `pkg/diff` (`diff.format_unified`).
+   - TrueColor gradient progress bars, Unicode sparklines (`▁▂▃▄▅▆▇█`), token-usage meters (`/usage`, `/cost`), motion-eased spinners, and a box-drawn live task panel (`/tasks` and on `todo_write`).
+4. **Logo & Deterministic Scene Export (`--render-logo`, `--export-scene`):**
+   - `--render-logo <path.png|path.svg>` renders a 256×256 RGBA8 PNG or 512×512 vector SVG.
+   - `--export-scene <dir>` renders 30 deterministic 256×256 PNG frames (`frames/frame_0000.png`..`frame_0029.png`), `emblem.svg`, a deterministic `scene_plan.json` (zones, beats, per-frame camera `pos`/`target`/`focal_mm`/`fstop`/`vol_density`/`specular_phase`/`eye_glow` ready for downstream Blender/Baku/Bloodshot rendering), and encodes `radsim_emblem.mp4` when `/usr/bin/ffmpeg` is installed.
+
+## Project Layout
+
+```text
+build.sh                        # Release build script -> blood/bin/radsim-blood
+README-BLOOD.md                 # This document
+blood/
+  workspace.blood               # Blood workspace manifest
+  app/
+    package.blood               # radsim_blood package manifest & capability grants
+    main.blood                  # CLI entrypoint & dispatch
+    config.blood                # CLI parser, provider config, .env loader, model catalog
+    prompts.blood               # System prompt & AGENTS.md/CLAUDE.md/RADSIM.md loader
+    safety.blood                # Catastrophic command & path safety guardrails
+    tools.blood                 # 17 core tools + OpenAI/Anthropic JSON schemas + colored diffs
+    api.blood                   # OpenAI/OpenRouter/RunPod & Anthropic HTTP + SSE parsers
+    graphics.blood              # Procedural emblem, Kitty/TrueColor banner, widgets, scene export
+    session.blood               # Session JSON save/load (--continue, --session)
+    agent.blood                 # Multi-turn agent loop & interactive REPL
+    radsim_tests.blood          # 21 Blood unit tests
+  lib/                          # Minimal vendored Blood packages (non-test sources only)
+    motion/ timeline/ image/ diff/ regex/ schedule/ tls/ tls_io/ http/
+  mock/
+    mock_server.py              # Local mock OpenAI-compatible server for E2E testing
+  bin/
+    radsim-blood                # Compiled release binary (generated by ./build.sh)
+```
+
+## Blood 0.0.19 Caveats
+
+- **Pre-alpha TLS/Crypto:** Blood's `pkg/http` + `pkg/tls` TLS 1.3 implementation is explicitly marked pre-alpha and unaudited by the Blood authors. Do not rely on it for security-critical production workloads.
+- **IPv4-only dialer:** `pkg/http`'s `ClientFetch` dialer connects over IPv4 only.
+- **Vendored package stripping:** Vendored packages in `blood/lib/` omit `*_tests.blood`, `refusals/`, `http/h3/` (which depends on `quic`), and `image/cabi/` to keep builds fast and binary size minimal.
+- **Shell access to secrets:** `run_shell_command` can still read secret files (for example `cat ~/.radsim/.env`). The original RadSim behaves the same way in direct mode when tested against the same mock, so this is a shared gap, not a regression, but it means the secret-read guard on the file tools is not a complete barrier.
+- **Live provider calls:** providers were exercised against local mock servers only. No request was sent to OpenRouter, OpenAI or Anthropic with a real key.
+- **Lint warnings:** `blood lint app/` currently reports non-fatal `empty_catch_swallow` / `silent_catch` warnings on defensive fallback `catch` blocks (e.g. optional JSON fields and best-effort stdout writes) and `unmarked_copy` advice on `Usage`; `blood check app/` passes cleanly (`ok: check`).

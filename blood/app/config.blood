@@ -1,0 +1,476 @@
+namespace radsim_blood
+
+pub const VERSION: str = "1.8.0-blood"
+
+pub const DEFAULT_OPENROUTER_MODEL: str = "z-ai/glm-5.3"
+pub const DEFAULT_OPENAI_MODEL: str = "gpt-5.4"
+pub const DEFAULT_CLAUDE_MODEL: str = "claude-opus-4-8"
+pub const DEFAULT_RUNPOD_MODEL: str = "Qwen/Qwen2.5-Coder-32B-Instruct"
+
+pub const OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+pub const OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+pub const ANTHROPIC_BASE_URL: str = "https://api.anthropic.com/v1"
+
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    OpenRouter
+    OpenAi
+    Claude
+    RunPod
+}
+
+pub fn Provider.as_str(p: Provider) -> str {
+    match p {
+        .OpenRouter => "openrouter",
+        .OpenAi => "openai",
+        .Claude => "claude",
+        .RunPod => "runpod",
+    }
+}
+
+pub fn provider_from_str(s: str) -> Option<Provider> {
+    let lower = to_ascii_lower(s.trim())
+    if lower == "openrouter" { return .Some(.OpenRouter) }
+    if lower == "openai" { return .Some(.OpenAi) }
+    if lower == "claude" || lower == "anthropic" { return .Some(.Claude) }
+    if lower == "runpod" || lower == "vllm" { return .Some(.RunPod) }
+    .None
+}
+
+pub fn default_model_for(p: Provider) -> str {
+    match p {
+        .OpenRouter => DEFAULT_OPENROUTER_MODEL,
+        .OpenAi => DEFAULT_OPENAI_MODEL,
+        .Claude => DEFAULT_CLAUDE_MODEL,
+        .RunPod => DEFAULT_RUNPOD_MODEL,
+    }
+}
+
+pub fn default_base_url_for(p: Provider) -> str {
+    match p {
+        .OpenRouter => OPENROUTER_BASE_URL,
+        .OpenAi => OPENAI_BASE_URL,
+        .Claude => ANTHROPIC_BASE_URL,
+        .RunPod => "http://127.0.0.1:8000/v1",
+    }
+}
+
+pub fn provider_env_var(p: Provider) -> str {
+    match p {
+        .OpenRouter => "OPENROUTER_API_KEY",
+        .OpenAi => "OPENAI_API_KEY",
+        .Claude => "ANTHROPIC_API_KEY",
+        .RunPod => "RUNPOD_API_KEY",
+    }
+}
+
+pub struct CliArgs {
+    pub prompt: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+    pub api_key: Option<str> = .None
+    pub print_mode: bool = false
+    pub yes: bool = false
+    pub safe: bool = false
+    pub no_stream: bool = false
+    pub list_models: Option<str> = .None
+    pub continue_session: bool = false
+    pub session: Option<str> = .None
+    pub quiet: bool = false
+    pub banner: bool = false
+    pub preview_banner: bool = false
+    pub no_context_files: bool = false
+    pub context_file: Option<str> = .None
+    pub show_version: bool = false
+    pub show_help: bool = false
+    pub render_logo: Option<str> = .None
+    pub export_scene: Option<str> = .None
+    pub verbose: bool = false
+    pub parse_error: Option<str> = .None
+}
+
+pub struct Config {
+    pub provider: Provider
+    pub model: str
+    pub api_key: str
+    pub base_url: str
+    pub stream: bool = true
+    pub auto_confirm: bool = false
+    pub safe_mode: bool = false
+    pub quiet: bool = false
+    pub banner: bool = false
+    pub no_context_files: bool = false
+    pub context_file: Option<str> = .None
+    pub verbose: bool = false
+    pub print_mode: bool = false
+    pub max_turns: u64 = 50
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_cli_args(args: [str]) -> CliArgs {
+    let res = CliArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-v" || a == "--version" {
+            res.show_version = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            res.show_help = true
+            i += 1
+        } else if a == "-p" || a == "--provider" {
+            if i + 1 >= args.len() {
+                res.parse_error = .Some("missing value for --provider")
+                return res
+            }
+            res.provider = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-m" || a == "--model" {
+            if i + 1 >= args.len() {
+                res.parse_error = .Some("missing value for --model")
+                return res
+            }
+            res.model = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-k" || a == "--api-key" {
+            if i + 1 >= args.len() {
+                res.parse_error = .Some("missing value for --api-key")
+                return res
+            }
+            res.api_key = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--print" {
+            res.print_mode = true
+            i += 1
+        } else if a == "-y" || a == "--yes" {
+            res.yes = true
+            i += 1
+        } else if a == "--safe" || a == "--confirm" {
+            res.safe = true
+            i += 1
+        } else if a == "--direct" || a == "--yolo" {
+            res.safe = false
+            i += 1
+        } else if a == "--no-stream" {
+            res.no_stream = true
+            i += 1
+        } else if a == "--list-models" {
+            if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                res.list_models = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                res.list_models = .Some("")
+                i += 1
+            }
+        } else if a == "-c" || a == "--continue" {
+            res.continue_session = true
+            i += 1
+        } else if a == "--session" {
+            if i + 1 >= args.len() {
+                res.parse_error = .Some("missing value for --session")
+                return res
+            }
+            res.session = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-q" || a == "--quiet" {
+            res.quiet = true
+            i += 1
+        } else if a == "--banner" {
+            res.banner = true
+            i += 1
+        } else if a == "--preview-banner" {
+            res.preview_banner = true
+            i += 1
+        } else if a == "-nc" || a == "--no-context-files" {
+            res.no_context_files = true
+            i += 1
+        } else if a == "--context-file" {
+            if i + 1 >= args.len() {
+                res.parse_error = .Some("missing value for --context-file")
+                return res
+            }
+            res.context_file = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--render-logo" {
+            if i + 1 >= args.len() {
+                res.parse_error = .Some("missing path for --render-logo")
+                return res
+            }
+            res.render_logo = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--export-scene" {
+            if i + 1 >= args.len() {
+                res.parse_error = .Some("missing directory for --export-scene")
+                return res
+            }
+            res.export_scene = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-V" || a == "--verbose" {
+            res.verbose = true
+            i += 1
+        } else if a.starts_with("--provider=") {
+            res.provider = .Some(a[11..].clone())
+            i += 1
+        } else if a.starts_with("--model=") {
+            res.model = .Some(a[8..].clone())
+            i += 1
+        } else if a.starts_with("--api-key=") {
+            res.api_key = .Some(a[10..].clone())
+            i += 1
+        } else if a.starts_with("--session=") {
+            res.session = .Some(a[10..].clone())
+            i += 1
+        } else if a.starts_with("--render-logo=") {
+            res.render_logo = .Some(a[14..].clone())
+            i += 1
+        } else if a.starts_with("--export-scene=") {
+            res.export_scene = .Some(a[15..].clone())
+            i += 1
+        } else if a == "--" {
+            i += 1
+            let parts: Vec<str> = []
+            while i < args.len() {
+                parts.push(args[i].clone())
+                i += 1
+            }
+            if !parts.is_empty() {
+                res.prompt = .Some(std.text.join(parts, " "))
+            }
+        } else if a.starts_with("-") {
+            res.parse_error = .Some("unknown option: $a")
+            return res
+        } else {
+            if res.prompt is .Some(prev) {
+                let combined = prev.clone()
+                combined.push(" ")
+                combined.push(a)
+                res.prompt = .Some(combined)
+            } else {
+                res.prompt = .Some(a.clone())
+            }
+            i += 1
+        }
+    }
+    res
+}
+
+pub fn help_text() -> str {
+    """
+radsim-blood $VERSION — Native Blood terminal coding agent
+
+Usage:
+  radsim-blood [OPTIONS] [PROMPT]
+
+Options:
+  -p, --provider NAME      Provider: openrouter (default), openai, claude, runpod
+  -m, --model ID           Model ID for the selected provider
+  -k, --api-key KEY        API key (or RADSIM_API_KEY / provider env var / ~/.radsim/.env)
+      --print              Non-interactive: run prompt once and exit
+  -y, --yes                Auto-confirm actions without prompting
+      --safe, --confirm    Confirmation-prompted safe mode for writes and shell commands
+      --no-stream          Disable SSE streaming responses
+      --list-models [Q]    List available models (optional substring filter) and exit
+  -c, --continue           Continue the most recent saved session for the current directory
+      --session ID|PATH    Resume a saved session by ID or file path
+  -q, --quiet              Compact startup header
+      --banner             Show the full animated startup banner
+      --preview-banner     Play the procedural TrueColor/Kitty logo animation and exit
+      --render-logo PATH   Render procedural emblem to PNG (.png) or SVG (.svg) and exit
+      --export-scene DIR   Export animated frames, emblem.svg, scene_plan.json (+ MP4 if ffmpeg)
+      --context-file PATH  Load additional context from a file
+  -nc, --no-context-files  Disable AGENTS.md / CLAUDE.md / RADSIM.md loading
+  -V, --verbose            Enable verbose diagnostics
+  -v, --version            Show version and exit
+  -h, --help               Show this help and exit
+
+Environment variables:
+  RADSIM_PROVIDER          Default provider (openrouter, openai, claude, runpod)
+  RADSIM_MODEL             Default model ID
+  RADSIM_API_KEY           API key override
+  RADSIM_BASE_URL          Override API base URL (e.g. local mock server or vLLM)
+  OPENROUTER_API_KEY       OpenRouter API key
+  OPENAI_API_KEY           OpenAI API key
+  ANTHROPIC_API_KEY        Anthropic Claude API key
+  RUNPOD_API_KEY           RunPod API key
+"""
+}
+
+/// Parse KEY=VALUE lines from a .env file (ignoring comments and blank lines).
+pub fn parse_dotenv(content: str) -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    let lines = content.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let body = if trimmed.starts_with("export ") {
+            trimmed[7..].trim()
+        } else {
+            trimmed
+        }
+        let eq = try { body.find("=")? } catch { NotFound { .. } => continue }
+        let key = body[0..eq].trim()
+        if key.is_empty() { continue }
+        let val = body[eq + 1..].trim()
+        // Strip matching surrounding quotes
+        let unquoted = if val.len() >= 2 && (
+            (val.byte(0) == '"' && val.byte(val.len() - 1) == '"') ||
+            (val.byte(0) == '\'' && val.byte(val.len() - 1) == '\'')
+        ) {
+            val[1..val.len() - 1].clone()
+        } else {
+            val
+        }
+        env.insert(move key, move unquoted)
+    }
+    env
+}
+
+pub fn load_radsim_dotenv() -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let result: Map<str, str> = Map.new()
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let p = std.path.join(std.path.join(home, ".radsim"), ".env")
+        let text = try { std.sys.Fs.read_text(p)? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        if !text.is_empty() {
+            return parse_dotenv(text)
+        }
+    }
+    result
+}
+
+priv fn lookup_env_or_dotenv(name: str, dotenv: Map<str, str>) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.trim().is_empty() { return .Some(v) }
+    }
+    if dotenv.get_cloned(name) is .Some(v) {
+        if !v.trim().is_empty() { return .Some(v) }
+    }
+    .None
+}
+
+pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } {
+    let dotenv = load_radsim_dotenv()
+
+    // Provider resolution: CLI > RADSIM_PROVIDER > OpenRouter
+    let prov_str = if cli.provider is .Some(p) {
+        p.clone()
+    } else if lookup_env_or_dotenv("RADSIM_PROVIDER", dotenv) is .Some(p) {
+        p
+    } else {
+        "openrouter"
+    }
+    let provider = provider_from_str(prov_str) ?? .OpenRouter
+
+    // Model resolution: CLI > RADSIM_MODEL > provider default
+    let model = if cli.model is .Some(m) {
+        m.clone()
+    } else if lookup_env_or_dotenv("RADSIM_MODEL", dotenv) is .Some(m) {
+        m
+    } else {
+        default_model_for(provider)
+    }
+
+    // API key resolution: CLI > RADSIM_API_KEY > provider-specific env var > ~/.radsim/.env
+    let api_key = if cli.api_key is .Some(k) {
+        k.clone()
+    } else if lookup_env_or_dotenv("RADSIM_API_KEY", dotenv) is .Some(k) {
+        k
+    } else if lookup_env_or_dotenv(provider_env_var(provider), dotenv) is .Some(k) {
+        k
+    } else {
+        ""
+    }
+
+    // Base URL resolution: RADSIM_BASE_URL > RUNPOD_BASE_URL (for runpod) > provider default
+    let base_url = if lookup_env_or_dotenv("RADSIM_BASE_URL", dotenv) is .Some(u) {
+        u
+    } else if provider == .RunPod && lookup_env_or_dotenv("RUNPOD_BASE_URL", dotenv) is .Some(u) {
+        u
+    } else {
+        default_base_url_for(provider)
+    }
+
+    Config {
+        provider: provider,
+        model: model,
+        api_key: api_key,
+        base_url: base_url,
+        stream: !cli.no_stream,
+        auto_confirm: cli.yes,
+        safe_mode: cli.safe,
+        quiet: cli.quiet,
+        banner: cli.banner,
+        no_context_files: cli.no_context_files,
+        context_file: cli.context_file.clone(),
+        verbose: cli.verbose,
+        print_mode: cli.print_mode,
+    }
+}
+
+pub struct ModelEntry {
+    pub provider: str
+    pub id: str
+    pub label: str
+}
+
+pub fn model_catalog() -> Vec<ModelEntry> {
+    [
+        ModelEntry { provider: "openrouter", id: "z-ai/glm-5.3", label: "Z.ai: GLM 5.3 (Default)" },
+        ModelEntry { provider: "openrouter", id: "z-ai/glm-5.3-flash", label: "Z.ai: GLM 5.3 Flash" },
+        ModelEntry { provider: "openrouter", id: "anthropic/claude-opus-5.5", label: "Anthropic: Claude Opus 5.5" },
+        ModelEntry { provider: "openrouter", id: "anthropic/claude-sonnet-5.5", label: "Anthropic: Claude Sonnet 5.5" },
+        ModelEntry { provider: "openrouter", id: "openai/gpt-6.1-sol", label: "OpenAI: GPT-6.1 Sol" },
+        ModelEntry { provider: "openrouter", id: "google/gemini-3.8-flash", label: "Google: Gemini 3.8 Flash" },
+        ModelEntry { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash", label: "DeepSeek: DeepSeek V4.1 Flash" },
+        ModelEntry { provider: "openrouter", id: "qwen/qwen3.8-max-prime", label: "Qwen: Qwen3.8 Max Prime" },
+        ModelEntry { provider: "openai", id: "gpt-5.4", label: "GPT-5.4 (Most capable)" },
+        ModelEntry { provider: "openai", id: "gpt-5.3-codex", label: "GPT-5.3 Codex (Agentic coding)" },
+        ModelEntry { provider: "openai", id: "gpt-5-mini", label: "GPT-5 Mini (Fast & cheap)" },
+        ModelEntry { provider: "claude", id: "claude-opus-4-8", label: "Claude Opus 4.8 (Most capable)" },
+        ModelEntry { provider: "claude", id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6 (Balanced)" },
+        ModelEntry { provider: "claude", id: "claude-haiku-4-5", label: "Claude Haiku 4.5 (Fast & cheap)" },
+        ModelEntry { provider: "runpod", id: "Qwen/Qwen2.5-Coder-32B-Instruct", label: "Qwen 2.5 Coder 32B (vLLM)" },
+        ModelEntry { provider: "runpod", id: "Qwen/Qwen3-Coder-30B-A3B-Instruct", label: "Qwen 3 Coder 30B MoE (vLLM)" },
+    ]
+}
+
+pub fn format_model_list(filter: str, provider_filter: Option<str>) -> str {
+    let q = to_ascii_lower(filter.trim())
+    let pf = match provider_filter {
+        .Some(p) => to_ascii_lower(p.trim()),
+        .None => "",
+    }
+    let out = "Available RadSim models:\n"
+    let count: u64 = 0
+    for m in model_catalog() {
+        if !pf.is_empty() && m.provider != pf { continue }
+        let match_q = q.is_empty()
+            || to_ascii_lower(m.id).contains(q)
+            || to_ascii_lower(m.label).contains(q)
+            || to_ascii_lower(m.provider).contains(q)
+        if match_q {
+            out.push("  [${m.provider}] ${m.id} — ${m.label}\n")
+            count += 1
+        }
+    }
+    if count == 0 {
+        out.push("  (no models matched \"$filter\")\n")
+    }
+    out
+}

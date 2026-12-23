@@ -1,0 +1,14 @@
+Workspace {
+    members: [
+        "app"
+        "lib/motion"
+        "lib/timeline"
+        "lib/image"
+        "lib/diff"
+        "lib/regex"
+        "lib/schedule"
+        "lib/tls"
+        "lib/tls_io"
+        "lib/http"
+    ]
+}
