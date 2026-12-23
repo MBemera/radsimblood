@@ -48,12 +48,35 @@ pub fn main() -> u8 {
             }
         }
 
-        let cfg = resolve_config(cli)
-
         if cli.preview_banner {
+            let cfg = resolve_config(cli)
             play_boot_banner(true, cfg)
             return 0
         }
+
+        let is_interactive = std.sys.Stdio.is_tty(0) && !cli.print_mode && cli.prompt is .None
+
+        if cli.setup {
+            if !is_interactive {
+                std.sys.Stdio.eprintln("radsim-blood: --setup requires an interactive terminal")
+                return 1
+            }
+            if run_onboarding() is .None {
+                return 0
+            }
+        } else if is_interactive
+            && !cli.skip_onboarding
+            && cli.api_key is .None
+            && cli.provider is .None
+            && !has_env_api_key()
+            && should_run_onboarding()
+        {
+            if run_onboarding() is .None {
+                return 0
+            }
+        }
+
+        let cfg = resolve_config(cli)
 
         // Resolve working directory
         let cwd = std.sys.Env.var("PWD") ?? "."

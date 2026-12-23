@@ -586,3 +586,194 @@ test "graphical status widgets render progress, sparkline, and colored diff" {
     let d = format_colored_diff("demo.blood", "let x = 1\n", "let x = 2\n")
     assert d.contains("-let x = 1") && d.contains("+let x = 2")
 }
+
+// ── Setup / Onboarding wizard tests ─────────────────────────────────────────
+
+test "cli parses --setup and --skip-onboarding flags" {
+    let a1 = parse_cli_args(["--setup"])
+    assert a1.parse_error is .None && a1.setup && !a1.skip_onboarding
+
+    let a2 = parse_cli_args(["--skip-onboarding", "--quiet"])
+    assert a2.parse_error is .None && !a2.setup && a2.skip_onboarding && a2.quiet
+
+    let h = help_text()
+    assert h.contains("--setup") && h.contains("--skip-onboarding")
+}
+
+test "setup choice and option parsing helpers" {
+    assert parse_yes_no_strict("yes") is .Some(v) && v
+    assert parse_yes_no_strict("Y") is .Some(v) && v
+    assert parse_yes_no_strict("no") is .Some(v) && !v
+    assert parse_yes_no_strict("N") is .Some(v) && !v
+    assert parse_yes_no_strict("maybe") is .None
+    assert parse_yes_no_strict("") is .None
+
+    assert parse_yes_default_no("y")
+    assert parse_yes_default_no("YES")
+    assert !parse_yes_default_no("n")
+    assert !parse_yes_default_no("")
+
+    assert parse_provider_choice("") is .Some(p) && p == "openrouter"
+    assert parse_provider_choice("1") is .Some(p) && p == "openrouter"
+    assert parse_provider_choice("2") is .Some(p) && p == "openai"
+    assert parse_provider_choice("3") is .Some(p) && p == "claude"
+    assert parse_provider_choice("4") is .Some(p) && p == "chatgpt"
+    assert parse_provider_choice("5") is .None
+
+    assert parse_index_choice("", 25, 1) is .Some(i) && i == 0
+    assert parse_index_choice("3", 25, 1) is .Some(i) && i == 2
+    assert parse_index_choice("", 6, 2) is .Some(i) && i == 1
+    assert parse_index_choice("0", 6, 2) is .None
+    assert parse_index_choice("7", 6, 2) is .None
+    assert parse_index_choice("abc", 6, 2) is .None
+
+    assert parse_u64_digits("500000") is .Some(n) && n == 500000
+    assert parse_u64_digits("0") is .Some(n) && n == 0
+    assert parse_u64_digits("") is .None
+    assert parse_u64_digits("-5") is .None
+
+    assert parse_api_key_option("") == "a"
+    assert parse_api_key_option("A") == "a"
+    assert parse_api_key_option("b") == "b"
+    assert parse_api_key_option("c") == "c"
+    assert parse_api_key_option("sk-or-dummy-key-1234567890abcdef") == "key:sk-or-dummy-key-1234567890abcdef"
+    assert parse_api_key_option("short") == "c"
+
+    assert is_valid_api_key_value("sk-or-v1-1234567890abcdef")
+    assert !is_valid_api_key_value("")
+    assert !is_valid_api_key_value("paste_your_key_here")
+    assert !is_valid_api_key_value("PASTE_YOUR_API_KEY")
+
+    assert provider_title("openrouter") == "Openrouter"
+    assert provider_title("openai") == "Openai"
+    assert provider_title("claude") == "Claude"
+    assert setup_models_for_provider("openrouter").len() == 25
+    assert setup_models_for_provider("openai").len() == 5
+    assert setup_models_for_provider("claude").len() == 3
+}
+
+test "setup .env rendering, writing, key preservation, and mode 0600" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_setup_env_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_dir = std.path.join(tmp.path(), ".radsim")
+        // Initial write for openrouter
+        assert write_env_file_at(cfg_dir, "openrouter", "z-ai/glm-5.3", "sk-or-key-1234567890abcdef")
+
+        let env_path = std.path.join(cfg_dir, ".env")
+        let st = std.sys.Fs.stat(env_path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let text1 = std.sys.Fs.read_text(env_path)?
+        assert text1.contains("# RadSim Configuration")
+        assert text1.contains("# This file is chmod 600 (secure)")
+        assert text1.contains("RADSIM_PROVIDER=\"openrouter\"")
+        assert text1.contains("RADSIM_MODEL=\"z-ai/glm-5.3\"")
+        assert text1.contains("# API Keys (preserved across provider switches)")
+        assert text1.contains("OPENROUTER_API_KEY=\"sk-or-key-1234567890abcdef\"")
+
+        // Second write switching to openai must preserve OPENROUTER_API_KEY
+        assert write_env_file_at(cfg_dir, "openai", "gpt-5.4", "sk-openai-key-1234567890abcdef")
+        let st2 = std.sys.Fs.stat(env_path)?
+        assert (st2.mode & 0o777u16) == 0o600u16
+
+        let parsed = read_dotenv_at(cfg_dir)
+        assert parsed.get_cloned("RADSIM_PROVIDER") is .Some(p) && p == "openai"
+        assert parsed.get_cloned("RADSIM_MODEL") is .Some(m) && m == "gpt-5.4"
+        assert parsed.get_cloned("OPENROUTER_API_KEY") is .Some(k1) && k1 == "sk-or-key-1234567890abcdef"
+        assert parsed.get_cloned("OPENAI_API_KEY") is .Some(k2) && k2 == "sk-openai-key-1234567890abcdef"
+
+        // Blank .env rendering includes placeholder and preserves other keys
+        let existing_keys = collect_preserved_keys(parsed)
+        let blank = render_env_file_blank("claude", "ANTHROPIC_API_KEY", provider_url("claude"), existing_keys)
+        assert blank.contains("RADSIM_PROVIDER=\"claude\"")
+        assert blank.contains("ANTHROPIC_API_KEY=\"\"")
+        assert blank.contains("OPENROUTER_API_KEY=\"sk-or-key-1234567890abcdef\"")
+        assert blank.contains("OPENAI_API_KEY=\"sk-openai-key-1234567890abcdef\"")
+    }
+}
+
+test "should_run_onboarding_in respects onboarding_complete.json and .env keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_setup_trig_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_dir = std.path.join(tmp.path(), ".radsim")
+        // Non-existent dir -> should run
+        assert should_run_onboarding_in(cfg_dir)
+
+        // Placeholder key in .env -> still should run
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let env_path = std.path.join(cfg_dir, ".env")
+        std.sys.write_text(env_path, "OPENROUTER_API_KEY=\"paste_your_key_here\"\n")?
+        assert should_run_onboarding_in(cfg_dir)
+
+        // Empty key in .env -> still should run
+        std.sys.write_text(env_path, "OPENROUTER_API_KEY=\"\"\n")?
+        assert should_run_onboarding_in(cfg_dir)
+
+        // Valid provider key in .env -> skip onboarding
+        std.sys.write_text(env_path, "OPENROUTER_API_KEY=\"sk-or-valid-1234567890abcdef\"\n")?
+        assert !should_run_onboarding_in(cfg_dir)
+
+        // Remove .env, add onboarding_complete.json -> skip onboarding
+        std.sys.write_text(env_path, "")?
+        assert should_run_onboarding_in(cfg_dir)
+        assert write_onboarding_complete_at(cfg_dir, "Matt")
+        assert !should_run_onboarding_in(cfg_dir)
+    }
+}
+
+test "setup JSON writers merge settings.json, global_memory.json, and write terms/onboarding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_setup_json_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_dir = std.path.join(tmp.path(), ".radsim")
+
+        // terms_accepted.json
+        assert write_terms_accepted_at(cfg_dir, "")
+        let terms_txt = std.sys.Fs.read_text(std.path.join(cfg_dir, "terms_accepted.json"))?
+        let t_cur = std.json.Cursor.new(terms_txt)
+        assert (t_cur.str_or("version", "") catch { std.json.Bad { .. } => "" }) == "1.0"
+        assert (t_cur.str_or("license", "") catch { std.json.Bad { .. } => "" }) == "MIT"
+
+        // settings.json merge preserves existing custom field
+        std.sys.write_text(std.path.join(cfg_dir, "settings.json"), "{\"custom_flag\": true}\n")?
+        assert update_settings_json_at(cfg_dir, [
+            JsonFieldPair { key: "auto_confirm", raw_value: "false" },
+            JsonFieldPair { key: "verbose", raw_value: "true" },
+            JsonFieldPair { key: "max_session_input_tokens", raw_value: "500000" },
+        ])
+        assert update_settings_json_at(cfg_dir, [
+            JsonFieldPair { key: "theme_palette", raw_value: "\"classic\"" },
+            JsonFieldPair { key: "last_provider", raw_value: "\"openrouter\"" },
+            JsonFieldPair { key: "last_model", raw_value: "\"z-ai/glm-5.3\"" },
+        ])
+        let set_txt = std.sys.Fs.read_text(std.path.join(cfg_dir, "settings.json"))?
+        let s_cur = std.json.Cursor.new(set_txt)
+        assert (s_cur.bool_or("custom_flag", false) catch { std.json.Bad { .. } => false })
+        assert !(s_cur.bool_or("auto_confirm", true) catch { std.json.Bad { .. } => true })
+        assert (s_cur.bool_or("verbose", false) catch { std.json.Bad { .. } => false })
+        assert (s_cur.u64_or("max_session_input_tokens", 0) catch { std.json.Bad { .. } => 0 }) == 500000
+        assert (s_cur.str_or("theme_palette", "") catch { std.json.Bad { .. } => "" }) == "classic"
+        assert (s_cur.str_or("last_provider", "") catch { std.json.Bad { .. } => "" }) == "openrouter"
+        assert (s_cur.str_or("last_model", "") catch { std.json.Bad { .. } => "" }) == "z-ai/glm-5.3"
+
+        // global_memory.json shape and preference accumulation
+        assert save_global_memory_preference_at(cfg_dir, "development_focus", "web development")
+        assert save_global_memory_preference_at(cfg_dir, "name", "Matt")
+        let mem_txt = std.sys.Fs.read_text(std.path.join(cfg_dir, "global_memory.json"))?
+        let m_cur = std.json.Cursor.new(mem_txt)
+        assert (m_cur.opt_str("created_at")?) is .Some(_)
+        assert (m_cur.opt_str("last_updated")?) is .Some(_)
+        assert (m_cur.opt_field("frameworks")?) is .Some(_)
+        assert (m_cur.opt_field("learned_patterns")?) is .Some(_)
+        assert (m_cur.opt_field("common_projects")?) is .Some(_)
+        let prefs_cur = m_cur.opt_field("preferences")?
+        assert prefs_cur is .Some(pc)
+            && (pc.str_or("development_focus", "") catch { std.json.Bad { .. } => "" }) == "web development"
+            && (pc.str_or("name", "") catch { std.json.Bad { .. } => "" }) == "Matt"
+    }
+}

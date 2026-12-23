@@ -127,7 +127,7 @@ pub fn run_agent_turn(
 }
 
 /// Handle interactive slash commands. Returns `false` to exit the REPL.
-pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed == "/exit" || trimmed == "/quit" || trimmed == "/q" {
         let sd = SessionData {
@@ -156,6 +156,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     /tasks             Show live task panel
     /clear             Clear conversation history
     /save              Save session JSON now
+    /setup, /onboarding Re-run the interactive setup wizard
     /banner            Replay animated procedural banner
     /exit, /quit       Save session and exit
 """)
@@ -202,6 +203,27 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
 
     if trimmed == "/banner" {
         play_boot_banner(true, sess.cfg)
+        return true
+    }
+
+    if trimmed == "/setup" || trimmed == "/onboarding" {
+        if run_onboarding() is .Some(res) {
+            let prov = provider_from_str(res.provider) ?? .OpenRouter
+            sess.cfg.provider = prov
+            sess.cfg.model = res.model
+            sess.cfg.api_key = res.api_key
+            let dotenv = load_radsim_dotenv()
+            let base_url = if std.sys.Env.var("RADSIM_BASE_URL") is .Some(u) {
+                if !u.trim().is_empty() { u } else { default_base_url_for(prov) }
+            } else if dotenv.get_cloned("RADSIM_BASE_URL") is .Some(u) {
+                if !u.trim().is_empty() { u } else { default_base_url_for(prov) }
+            } else {
+                default_base_url_for(prov)
+            }
+            sess.cfg.base_url = base_url
+            sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
+            write_stdout("  \x1b[32m✓\x1b[0m Reloaded: ${sess.cfg.provider.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
+        }
         return true
     }
 

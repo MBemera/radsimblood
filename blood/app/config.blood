@@ -86,6 +86,8 @@ pub struct CliArgs {
     pub render_logo: Option<str> = .None
     pub export_scene: Option<str> = .None
     pub verbose: bool = false
+    pub setup: bool = false
+    pub skip_onboarding: bool = false
     pub parse_error: Option<str> = .None
 }
 
@@ -220,6 +222,12 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
         } else if a == "-V" || a == "--verbose" {
             res.verbose = true
             i += 1
+        } else if a == "--setup" {
+            res.setup = true
+            i += 1
+        } else if a == "--skip-onboarding" {
+            res.skip_onboarding = true
+            i += 1
         } else if a.starts_with("--provider=") {
             res.provider = .Some(a[11..].clone())
             i += 1
@@ -291,6 +299,8 @@ Options:
       --export-scene DIR   Export animated frames, emblem.svg, scene_plan.json (+ MP4 if ffmpeg)
       --context-file PATH  Load additional context from a file
   -nc, --no-context-files  Disable AGENTS.md / CLAUDE.md / RADSIM.md loading
+      --setup              Re-run the setup wizard
+      --skip-onboarding    Skip the first-time setup wizard
   -V, --verbose            Enable verbose diagnostics
   -v, --version            Show version and exit
   -h, --help               Show this help and exit

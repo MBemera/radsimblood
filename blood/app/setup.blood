@@ -1,0 +1,1651 @@
+namespace radsim_blood
+
+// ── Data types & static catalogues (matching Python RadSim 1.8.0) ───────────
+
+pub struct SetupResult {
+    pub api_key: str
+    pub provider: str
+    pub model: str
+}
+
+pub struct SetupModelChoice {
+    pub id: str
+    pub label: str
+}
+
+pub struct PaletteChoice {
+    pub key: str
+    pub label: str
+    pub description: str
+}
+
+pub struct FontProfileChoice {
+    pub key: str
+    pub label: str
+    pub description: str
+}
+
+pub struct EnvKeyPair {
+    pub key: str
+    pub value: str
+}
+
+pub struct JsonFieldPair {
+    pub key: str
+    pub raw_value: str
+}
+
+pub fn provider_url(provider: str) -> str {
+    let lower = to_ascii_lower(provider.trim())
+    if lower == "openrouter" { return "https://openrouter.ai/keys" }
+    if lower == "openai" { return "https://platform.openai.com/api-keys" }
+    if lower == "claude" || lower == "anthropic" { return "https://console.anthropic.com/settings/keys" }
+    if lower == "runpod" { return "https://www.runpod.io/console/user/settings" }
+    "https://openrouter.ai/keys"
+}
+
+pub fn provider_env_var_name(provider: str) -> str {
+    let lower = to_ascii_lower(provider.trim())
+    if lower == "openrouter" { return "OPENROUTER_API_KEY" }
+    if lower == "openai" { return "OPENAI_API_KEY" }
+    if lower == "claude" || lower == "anthropic" { return "ANTHROPIC_API_KEY" }
+    if lower == "runpod" { return "RUNPOD_API_KEY" }
+    "RADSIM_API_KEY"
+}
+
+pub fn provider_title(provider: str) -> str {
+    if provider.is_empty() { return "" }
+    let lower = to_ascii_lower(provider)
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let first = lower.byte(0)
+    if first >= 'a' && first <= 'z' {
+        out.push_byte(first - 32)
+    } else {
+        out.push_byte(first)
+    }
+    for i in 1..lower.len() {
+        out.push_byte(lower.byte(i))
+    }
+    out.to_str() catch { std.Malformed { .. } => lower }
+}
+
+pub fn setup_models_for_provider(provider: str) -> Vec<SetupModelChoice> {
+    let lower = to_ascii_lower(provider.trim())
+    if lower == "claude" {
+        return [
+            SetupModelChoice { id: "claude-opus-4-8", label: "Claude Opus 4.8 (Most capable — recommended)" },
+            SetupModelChoice { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6 (Best speed/intelligence balance)" },
+            SetupModelChoice { id: "claude-haiku-4-5", label: "Claude Haiku 4.5 (Fast & cheap)" },
+        ]
+    }
+    if lower == "openai" {
+        return [
+            SetupModelChoice { id: "gpt-5.4", label: "GPT-5.4 (Most capable)" },
+            SetupModelChoice { id: "gpt-5.3-codex", label: "GPT-5.3 Codex (Agentic coding)" },
+            SetupModelChoice { id: "gpt-5.2", label: "GPT-5.2 (Recommended)" },
+            SetupModelChoice { id: "gpt-5.2-codex", label: "GPT-5.2 Codex (Cheap)" },
+            SetupModelChoice { id: "gpt-5-mini", label: "GPT-5 Mini (Fast & cheap)" },
+        ]
+    }
+    // openrouter (exact 25-model catalogue from Python radsim/config.py)
+    [
+        SetupModelChoice { id: "z-ai/glm-5.3", label: "Z.ai: GLM 5.3 (Default)" },
+        SetupModelChoice { id: "z-ai/glm-5.3-prime", label: "Z.ai: GLM 5.3 Prime" },
+        SetupModelChoice { id: "z-ai/glm-5.3-flashx", label: "Z.ai: GLM 5.3 FlashX" },
+        SetupModelChoice { id: "z-ai/glm-5.3-flash", label: "Z.ai: GLM 5.3 Flash" },
+        SetupModelChoice { id: "openai/gpt-6.1-sol", label: "OpenAI: GPT-6.1 Sol" },
+        SetupModelChoice { id: "openai/gpt-6.1-sol-pro", label: "OpenAI: GPT-6.1 Sol Pro" },
+        SetupModelChoice { id: "openai/gpt-6-astra", label: "OpenAI: GPT-6 Astra" },
+        SetupModelChoice { id: "openai/gpt-6-astra-pro", label: "OpenAI: GPT-6 Astra Pro" },
+        SetupModelChoice { id: "openai/gpt-6-luna", label: "OpenAI: GPT-6 Luna" },
+        SetupModelChoice { id: "openai/gpt-6-luna-pro", label: "OpenAI: GPT-6 Luna Pro" },
+        SetupModelChoice { id: "anthropic/claude-opus-5.5", label: "Anthropic: Claude Opus 5.5" },
+        SetupModelChoice { id: "anthropic/claude-sonnet-5.5", label: "Anthropic: Claude Sonnet 5.5" },
+        SetupModelChoice { id: "anthropic/claude-haiku-5.5", label: "Anthropic: Claude Haiku 5.5" },
+        SetupModelChoice { id: "anthropic/claude-fable-5.1", label: "Anthropic: Claude Fable 5.1" },
+        SetupModelChoice { id: "google/gemini-3.8-flash", label: "Google: Gemini 3.8 Flash" },
+        SetupModelChoice { id: "x-ai/grok-4.7", label: "SpaceXAI: Grok 4.7" },
+        SetupModelChoice { id: "qwen/qwen3.8-max-prime", label: "Qwen: Qwen3.8 Max Prime" },
+        SetupModelChoice { id: "moonshotai/kimi-k3", label: "MoonshotAI: Kimi K3" },
+        SetupModelChoice { id: "deepseek/deepseek-v4.1-flash", label: "DeepSeek: DeepSeek V4.1 Flash" },
+        SetupModelChoice { id: "deepseek/deepseek-v4-pro-0813", label: "DeepSeek: DeepSeek V4 Pro 0813" },
+        SetupModelChoice { id: "minimax/minimax-m3", label: "MiniMax: MiniMax M3" },
+        SetupModelChoice { id: "meta/muse-wonder", label: "Meta: Muse Wonder" },
+        SetupModelChoice { id: "stepfun/step-5-preview", label: "StepFun: Step 5 Preview" },
+        SetupModelChoice { id: "mistralai/mistral-large-4-0", label: "Mistral: Mistral Large 4" },
+        SetupModelChoice { id: "bytedance-seed/seed-2.0-code", label: "ByteDance Seed: Seed-2.0-Code" },
+    ]
+}
+
+pub fn setup_palettes() -> Vec<PaletteChoice> {
+    [
+        PaletteChoice {
+            key: "omarchy",
+            label: "Omarchy System (live desktop theme)",
+            description: "Follows your active Omarchy theme colors.toml automatically.",
+        },
+        PaletteChoice {
+            key: "classic",
+            label: "Classic (saturated cyan/magenta)",
+            description: "The original RadSim palette.",
+        },
+        PaletteChoice {
+            key: "soft-neon",
+            label: "Soft Neon (sky + violet)",
+            description: "Modern pastel palette, easy on the eyes.",
+        },
+        PaletteChoice {
+            key: "tokyo-night",
+            label: "Tokyo Night (cool, muted)",
+            description: "Popular dark editor palette.",
+        },
+        PaletteChoice {
+            key: "warm-terminal",
+            label: "Warm Terminal (amber + teal)",
+            description: "Retro-modern, distinctive.",
+        },
+        PaletteChoice {
+            key: "mono-mint",
+            label: "Monochrome Mint (minimal)",
+            description: "Minimal green with pink accent.",
+        },
+    ]
+}
+
+pub fn setup_font_profiles() -> Vec<FontProfileChoice> {
+    [
+        FontProfileChoice {
+            key: "nerd",
+            label: "Nerd Font (extra glyphs)",
+            description: "Requires a Nerd Font patched terminal font.",
+        },
+        FontProfileChoice {
+            key: "unicode",
+            label: "Unicode (modern terminals)",
+            description: "Clean glyphs that work in most modern terminals.",
+        },
+        FontProfileChoice {
+            key: "ascii",
+            label: "ASCII (maximum compatibility)",
+            description: "Pure ASCII — safe in any terminal, no Unicode required.",
+        },
+    ]
+}
+
+pub fn setup_animation_levels() -> Vec<str> {
+    ["full", "subtle", "off"]
+}
+
+// ── Choice & option parsing helpers (unit-tested) ───────────────────────────
+
+pub fn is_valid_api_key_value(val: str) -> bool {
+    let trimmed = val.trim()
+    if trimmed.is_empty() { return false }
+    let lower = to_ascii_lower(trimmed)
+    !lower.starts_with("paste_your")
+}
+
+pub fn parse_u64_digits(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > 1844674407370955161u64 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+pub fn parse_index_choice(raw: str, max_inclusive: u64, default_one_based: u64) -> Option<u64> {
+    let trimmed = raw.trim()
+    let val = if trimmed.is_empty() {
+        default_one_based
+    } else {
+        match parse_u64_digits(trimmed) {
+            .Some(n) => n,
+            .None => return .None,
+        }
+    }
+    if val >= 1 && val <= max_inclusive {
+        .Some(val - 1)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_yes_no_strict(raw: str) -> Option<bool> {
+    let lower = to_ascii_lower(raw.trim())
+    if lower == "yes" || lower == "y" { return .Some(true) }
+    if lower == "no" || lower == "n" { return .Some(false) }
+    .None
+}
+
+pub fn parse_yes_default_no(raw: str) -> bool {
+    let lower = to_ascii_lower(raw.trim())
+    lower == "y" || lower == "yes"
+}
+
+pub fn parse_provider_choice(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let c = if trimmed.is_empty() { "1" } else { trimmed }
+    if c == "1" { return .Some("openrouter") }
+    if c == "2" { return .Some("openai") }
+    if c == "3" { return .Some("claude") }
+    if c == "4" { return .Some("chatgpt") }
+    .None
+}
+
+/// Parse the API key option prompt:
+/// returns "a", "b", "c", or "key:<raw_key>" if user pasted a key (>= 20 chars) directly.
+pub fn parse_api_key_option(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "a" }
+    let lower = to_ascii_lower(trimmed)
+    if lower == "a" || lower == "b" || lower == "c" {
+        return lower
+    }
+    if trimmed.len() >= 20 {
+        return "key:$trimmed"
+    }
+    "c"
+}
+
+// ── Path, timestamp, and file I/O helpers ───────────────────────────────────
+
+pub fn radsim_config_dir_for(home: str) -> str {
+    std.path.join(home, ".radsim")
+}
+
+pub fn radsim_config_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some(radsim_config_dir_for(home))
+        }
+    }
+    .None
+}
+
+priv fn setup_pad2(n: i64) -> str {
+    if n < 10 && n >= 0 { "0$n" } else { "$n" }
+}
+
+priv fn setup_pad4(n: i64) -> str {
+    if n >= 0 && n < 10 { "000$n" }
+    else if n >= 0 && n < 100 { "00$n" }
+    else if n >= 0 && n < 1000 { "0$n" }
+    else { "$n" }
+}
+
+priv fn setup_pad6(n: i64) -> str {
+    let s = "$n"
+    let out = ""
+    let i: u64 = s.len()
+    while i < 6 {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+pub fn format_local_datetime() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
+    let y = setup_pad4(dt.date.year.to_i64())
+    let mo = setup_pad2(dt.date.month.to_i64())
+    let d = setup_pad2(dt.date.day.to_i64())
+    let h = setup_pad2(dt.time.hour.to_i64())
+    let mi = setup_pad2(dt.time.minute.to_i64())
+    let s = setup_pad2(dt.time.second.to_i64())
+    "$y-$mo-$d $h:$mi:$s"
+}
+
+pub fn format_local_iso() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
+    let y = setup_pad4(dt.date.year.to_i64())
+    let mo = setup_pad2(dt.date.month.to_i64())
+    let d = setup_pad2(dt.date.day.to_i64())
+    let h = setup_pad2(dt.time.hour.to_i64())
+    let mi = setup_pad2(dt.time.minute.to_i64())
+    let s = setup_pad2(dt.time.second.to_i64())
+    let us = setup_pad6((dt.time.nano / 1000u32).to_i64())
+    "$y-${mo}-${d}T$h:$mi:$s.$us"
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn write_secure_file_0600(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let af = try { std.sys.AtomicFile.create(path, 0o600u32)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    try {
+        af.write_all(content)?
+    } catch {
+        std.sys.IoError { .. } => {
+            af.abort()
+            return false
+        },
+    }
+    try {
+        af.commit()?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+// ── .env rendering, reading, and writing ────────────────────────────────────
+
+priv fn known_preserved_env_keys() -> Vec<str> {
+    [
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "RUNPOD_API_KEY",
+        "RADSIM_ACCESS_CODE",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+    ]
+}
+
+pub fn collect_preserved_keys(dotenv: Map<str, str>) -> Vec<EnvKeyPair> {
+    let out: Vec<EnvKeyPair> = []
+    for k in known_preserved_env_keys() {
+        if dotenv.get_cloned(k) is .Some(v) {
+            if is_valid_api_key_value(v) {
+                out.push(EnvKeyPair { key: k.clone(), value: v })
+            }
+        }
+    }
+    out
+}
+
+pub fn upsert_env_key(keys: Vec<EnvKeyPair>, key_name: str, key_value: str) -> Vec<EnvKeyPair> {
+    let out: Vec<EnvKeyPair> = []
+    let found = false
+    for pair in keys {
+        if pair.key == key_name {
+            if is_valid_api_key_value(key_value) {
+                out.push(EnvKeyPair { key: key_name.clone(), value: key_value.clone() })
+            }
+            found = true
+        } else {
+            out.push(EnvKeyPair { key: pair.key.clone(), value: pair.value.clone() })
+        }
+    }
+    if !found && is_valid_api_key_value(key_value) {
+        out.push(EnvKeyPair { key: key_name.clone(), value: key_value.clone() })
+    }
+    out
+}
+
+pub fn render_env_file_final(provider: str, model: str, keys: Vec<EnvKeyPair>) -> str {
+    let out = "# RadSim Configuration\n# This file is chmod 600 (secure)\n\n"
+    if !provider.is_empty() {
+        out.push("RADSIM_PROVIDER=\"$provider\"\n")
+    }
+    if !model.is_empty() {
+        out.push("RADSIM_MODEL=\"$model\"\n")
+    }
+    out.push("\n# API Keys (preserved across provider switches)\n")
+    for pair in keys {
+        if is_valid_api_key_value(pair.value) {
+            out.push("${pair.key}=\"${pair.value}\"\n")
+        }
+    }
+    out
+}
+
+pub fn render_env_file_step_a(provider: str, keys: Vec<EnvKeyPair>) -> str {
+    let out = "# RadSim Configuration\n# This file is chmod 600 (secure)\n\n"
+    out.push("RADSIM_PROVIDER=\"$provider\"\n\n")
+    out.push("# API Keys\n")
+    for pair in keys {
+        if is_valid_api_key_value(pair.value) {
+            out.push("${pair.key}=\"${pair.value}\"\n")
+        }
+    }
+    out
+}
+
+pub fn render_env_file_blank(provider: str, env_var_name: str, provider_url_str: str, existing_keys: Vec<EnvKeyPair>) -> str {
+    let out = "# RadSim Configuration\n"
+    out.push("# This file is chmod 600 (secure)\n")
+    out.push("#\n")
+    out.push("# Add your API key below and run 'radsim' again.\n")
+    out.push("# Get your key from: $provider_url_str\n\n")
+    out.push("RADSIM_PROVIDER=\"$provider\"\n\n")
+    out.push("# Paste your API key between the quotes below:\n")
+    out.push("$env_var_name=\"\"\n\n")
+    for pair in existing_keys {
+        if pair.key != env_var_name && is_valid_api_key_value(pair.value) {
+            out.push("${pair.key}=\"${pair.value}\"\n")
+        }
+    }
+    out
+}
+
+pub fn read_dotenv_at(config_dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let env_path = std.path.join(config_dir, ".env")
+    let text = try { std.sys.Fs.read_text(env_path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if text.is_empty() {
+        return Map.new()
+    }
+    parse_dotenv(text)
+}
+
+pub fn write_env_file_at(config_dir: str, provider: str, model: str, api_key: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(config_dir)? } catch { std.sys.IoError { .. } => return false }
+    let existing = read_dotenv_at(config_dir)
+    let env_var = provider_env_var_name(provider)
+    let keys = upsert_env_key(collect_preserved_keys(existing), env_var, api_key)
+    let content = render_env_file_final(provider, model, keys)
+    let env_path = std.path.join(config_dir, ".env")
+    write_secure_file_0600(env_path, content)
+}
+
+// ── Onboarding trigger logic ────────────────────────────────────────────────
+
+pub fn has_env_api_key() -> bool needs { std.sys.Env } {
+    let vars = [
+        "RADSIM_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "RUNPOD_API_KEY",
+    ]
+    for name in vars {
+        if std.sys.Env.var(name) is .Some(v) {
+            if is_valid_api_key_value(v) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn should_run_onboarding_in(config_dir: str) -> bool needs { std.sys.Fs } {
+    let onb_file = std.path.join(config_dir, "onboarding_complete.json")
+    if file_exists(onb_file) {
+        return false
+    }
+    let env_file = std.path.join(config_dir, ".env")
+    if file_exists(env_file) {
+        let dotenv = read_dotenv_at(config_dir)
+        let keys = collect_preserved_keys(dotenv)
+        for pair in keys {
+            if pair.key == "OPENROUTER_API_KEY"
+                || pair.key == "OPENAI_API_KEY"
+                || pair.key == "ANTHROPIC_API_KEY"
+                || pair.key == "RUNPOD_API_KEY"
+            {
+                if is_valid_api_key_value(pair.value) {
+                    return false
+                }
+            }
+        }
+        if dotenv.get_cloned("RADSIM_API_KEY") is .Some(k) {
+            if is_valid_api_key_value(k) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn should_run_onboarding() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if radsim_config_dir() is .Some(dir) {
+        return should_run_onboarding_in(dir)
+    }
+    true
+}
+
+// ── JSON file persistence (terms, onboarding_complete, settings, memory) ────
+
+priv fn json_encode_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn parse_json_object_fields(raw: str) -> Vec<JsonFieldPair> {
+    let fields: Vec<JsonFieldPair> = []
+    if raw.trim().is_empty() { return fields }
+    let cur = std.json.Cursor.new(raw)
+    loop (i: u64 = 0) {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => .None }
+        let .Some(f) = f_opt else { break }
+        let k = f.key_str() catch { std.json.Bad { .. } => continue(i + 1) }
+        let v_bytes = f.value.raw() catch { std.json.Bad { .. } => continue(i + 1) }
+        let v = std.text.from_utf8_lossy(v_bytes).trim()
+        fields.push(JsonFieldPair { key: k, raw_value: v })
+        continue(i + 1)
+    }
+    fields
+}
+
+priv fn upsert_json_field(fields: Vec<JsonFieldPair>, key: str, raw_value: str) -> Vec<JsonFieldPair> {
+    let out: Vec<JsonFieldPair> = []
+    let found = false
+    for f in fields {
+        if f.key == key {
+            out.push(JsonFieldPair { key: key.clone(), raw_value: raw_value.clone() })
+            found = true
+        } else {
+            out.push(JsonFieldPair { key: f.key.clone(), raw_value: f.raw_value.clone() })
+        }
+    }
+    if !found {
+        out.push(JsonFieldPair { key: key.clone(), raw_value: raw_value.clone() })
+    }
+    out
+}
+
+priv fn render_json_object(fields: Vec<JsonFieldPair>) -> str {
+    if fields.is_empty() { return "{}\n" }
+    let out = "{\n"
+    for i in 0..fields.len() {
+        let f = fields[i]
+        out.push("  ${json_encode_str(f.key)}: ${f.raw_value}")
+        if i + 1 < fields.len() {
+            out.push(",\n")
+        } else {
+            out.push("\n")
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+pub fn update_settings_json_at(config_dir: str, patches: Vec<JsonFieldPair>) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(config_dir)? } catch { std.sys.IoError { .. } => return false }
+    let path = std.path.join(config_dir, "settings.json")
+    let existing_text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let fields = parse_json_object_fields(existing_text)
+    for p in patches {
+        fields = upsert_json_field(fields, p.key, p.raw_value)
+    }
+    let rendered = render_json_object(fields)
+    try { std.sys.write_text(path, rendered)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn save_global_memory_preference_at(config_dir: str, key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try { std.sys.Fs.make_dir_all(config_dir)? } catch { std.sys.IoError { .. } => return false }
+    let path = std.path.join(config_dir, "global_memory.json")
+    let existing_text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let now_iso = format_local_iso()
+    let created_at = now_iso.clone()
+    let prefs: Vec<JsonFieldPair> = []
+    let frameworks_raw = "{\n    \"commonly_used\": []\n  }"
+    let learned_raw = "[]"
+    let projects_raw = "[]"
+
+    if !existing_text.trim().is_empty() {
+        let cur = std.json.Cursor.new(existing_text)
+        if (cur.opt_str("created_at") catch { std.json.Bad { .. } => .None }) is .Some(ca) {
+            if !ca.is_empty() { created_at = ca }
+        }
+        if (cur.opt_field("preferences") catch { std.json.Bad { .. } => .None }) is .Some(p_cur) {
+            let p_raw_bytes = p_cur.raw() catch { std.json.Bad { .. } => b"{}"[..] }
+            let p_raw = std.text.from_utf8_lossy(p_raw_bytes)
+            prefs = parse_json_object_fields(p_raw)
+        }
+        if (cur.opt_field("frameworks") catch { std.json.Bad { .. } => .None }) is .Some(fw_cur) {
+            let fw_bytes = fw_cur.raw() catch { std.json.Bad { .. } => b"{}"[..] }
+            let fw_s = std.text.from_utf8_lossy(fw_bytes).trim()
+            if !fw_s.is_empty() { frameworks_raw = fw_s }
+        }
+        if (cur.opt_field("learned_patterns") catch { std.json.Bad { .. } => .None }) is .Some(lp_cur) {
+            let lp_bytes = lp_cur.raw() catch { std.json.Bad { .. } => b"[]"[..] }
+            let lp_s = std.text.from_utf8_lossy(lp_bytes).trim()
+            if !lp_s.is_empty() { learned_raw = lp_s }
+        }
+        if (cur.opt_field("common_projects") catch { std.json.Bad { .. } => .None }) is .Some(cp_cur) {
+            let cp_bytes = cp_cur.raw() catch { std.json.Bad { .. } => b"[]"[..] }
+            let cp_s = std.text.from_utf8_lossy(cp_bytes).trim()
+            if !cp_s.is_empty() { projects_raw = cp_s }
+        }
+    }
+
+    prefs = upsert_json_field(prefs, key, json_encode_str(value))
+
+    let prefs_json = if prefs.is_empty() {
+        "{}"
+    } else {
+        let s = "{\n"
+        for i in 0..prefs.len() {
+            let pf = prefs[i]
+            s.push("    ${json_encode_str(pf.key)}: ${pf.raw_value}")
+            if i + 1 < prefs.len() { s.push(",\n") } else { s.push("\n") }
+        }
+        s.push("  }")
+        s
+    }
+
+    let out = "{\n"
+    out.push("  \"created_at\": ${json_encode_str(created_at)},\n")
+    out.push("  \"preferences\": $prefs_json,\n")
+    out.push("  \"frameworks\": $frameworks_raw,\n")
+    out.push("  \"learned_patterns\": $learned_raw,\n")
+    out.push("  \"common_projects\": $projects_raw,\n")
+    out.push("  \"last_updated\": ${json_encode_str(now_iso)}\n")
+    out.push("}\n")
+
+    try { std.sys.write_text(path, out)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn write_terms_accepted_at(config_dir: str, user_name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try { std.sys.Fs.make_dir_all(config_dir)? } catch { std.sys.IoError { .. } => return false }
+    let now = format_local_datetime()
+    let out = "{\n"
+    out.push("  \"accepted_at\": ${json_encode_str(now)},\n")
+    out.push("  \"version\": \"1.0\",\n")
+    out.push("  \"user_name\": ${json_encode_str(user_name)},\n")
+    out.push("  \"license\": \"MIT\"\n")
+    out.push("}\n")
+    let path = std.path.join(config_dir, "terms_accepted.json")
+    try { std.sys.write_text(path, out)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn write_onboarding_complete_at(config_dir: str, user_name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try { std.sys.Fs.make_dir_all(config_dir)? } catch { std.sys.IoError { .. } => return false }
+    let now = format_local_datetime()
+    let out = "{\n"
+    out.push("  \"completed_at\": ${json_encode_str(now)},\n")
+    out.push("  \"version\": \"1.0\",\n")
+    out.push("  \"user_name\": ${json_encode_str(user_name)}\n")
+    out.push("}\n")
+    let path = std.path.join(config_dir, "onboarding_complete.json")
+    try { std.sys.write_text(path, out)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// ── Terminal UI helpers ─────────────────────────────────────────────────────
+
+priv fn setup_write(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn setup_println(s: str) needs { std.sys.Stdio } {
+    setup_write("$s\n")
+}
+
+priv fn setup_clear_screen() needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.Command {
+        program: "clear",
+        args: [],
+        cwd: ".",
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_000_000_000,
+    }
+    let ok = try {
+        let res = std.sys.Process.run_status(cmd)?
+        match res.status {
+            .Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        setup_write("\x1b[H\x1b[2J\x1b[3J")
+    }
+}
+
+priv fn read_prompt_line(prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    setup_write(prompt)
+    let buf = std.bytes.Bytes.new()
+    let one = std.bytes.Bytes.with_capacity(1)
+    let got_any = false
+    loop (done: bool = false) {
+        if done { break }
+        one.clear()
+        let n = try { std.sys.Stdio.read_in_max(mut one, 1)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            if !got_any { return .None }
+            break
+        }
+        got_any = true
+        let b = one.view_of()[0]
+        if b == '\n' { break }
+        if b != '\r' {
+            buf.push_byte(b)
+        }
+        continue(false)
+    }
+    let s = buf.to_str() catch { std.Malformed { .. } => "" }
+    .Some(s)
+}
+
+priv fn setup_pause(message: str) -> bool needs { std.sys.Stdio } {
+    if read_prompt_line("\n  $message") is .None {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    true
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+priv fn center_str(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width { return s.clone() }
+    let pad = width - n
+    let left = pad / 2
+    let right = pad - left
+    "${repeat_str(" ", left)}$s${repeat_str(" ", right)}"
+}
+
+priv fn print_header(title: str) needs { std.sys.Stdio } {
+    let width: u64 = 50
+    setup_println("")
+    setup_println("  ╭${repeat_str("─", width)}╮")
+    setup_println("  │${center_str(title, width)}│")
+    setup_println("  ╰${repeat_str("─", width)}╯")
+    setup_println("")
+}
+
+priv fn print_box(lines: Vec<str>, title: Option<str>) needs { std.sys.Stdio } {
+    let max_len: u64 = 0
+    for line in lines {
+        if line.len() > max_len { max_len = line.len() }
+    }
+    let width: u64 = max_len + 4
+    if width < 50 { width = 50 }
+
+    setup_println("")
+    if title is .Some(t) {
+        let dashes = if width > t.len() + 4 { width - t.len() - 4 } else { 0 }
+        setup_println("  ┌─ $t ${repeat_str("─", dashes)}┐")
+    } else {
+        setup_println("  ┌${repeat_str("─", width)}┐")
+    }
+
+    for line in lines {
+        let padding = if width > line.len() + 2 { width - line.len() - 2 } else { 0 }
+        setup_println("  │ $line${repeat_str(" ", padding)}│")
+    }
+
+    setup_println("  └${repeat_str("─", width)}┘")
+    setup_println("")
+}
+
+// ── Wizard steps (matching Python radsim/onboarding.py) ─────────────────────
+
+priv fn step_terms_and_conditions() -> bool needs { std.sys.Process, std.sys.Stdio } {
+    setup_clear_screen()
+    print_header("Terms & Conditions")
+
+    setup_println("  Before using RadSim, you must review and accept the following terms.")
+    setup_println("")
+
+    print_box(
+        [
+            "RadSim - MIT License",
+            "Copyright (c) 2024-2026 Matthew Bright",
+        ],
+        .Some("LICENSE"),
+    )
+
+    setup_println("  Key Terms:")
+    setup_println("")
+    setup_println("  1. MIT LICENSE")
+    setup_println("     RadSim is free and open source. You may use, copy, modify,")
+    setup_println("     merge, publish, distribute, sublicense, and/or sell copies")
+    setup_println("     of RadSim subject to the MIT License terms.")
+    setup_println("")
+    setup_println("  2. NO WARRANTY")
+    setup_println("     RadSim is provided \"AS IS\" without any warranty.")
+    setup_println("     The author is not liable for any damages arising from use.")
+    setup_println("")
+    setup_println("  3. AI-GENERATED CODE WARNING")
+    setup_println("     RadSim generates code using AI models. You are solely")
+    setup_println("     responsible for reviewing, testing, and validating ALL")
+    setup_println("     generated code before use in any environment.")
+    setup_println("")
+    setup_println("  4. FILE SYSTEM OPERATIONS")
+    setup_println("     RadSim reads, writes, and deletes files on your system.")
+    setup_println("     You are responsible for maintaining backups.")
+    setup_println("")
+    setup_println("  5. ASSUMPTION OF RISK")
+    setup_println("     By accepting, you acknowledge you understand the risks")
+    setup_println("     of AI-powered code generation and file manipulation.")
+    setup_println("")
+    setup_println("  Full details: LICENSE, DISCLAIMER.md, and NOTICE files.")
+    setup_println("")
+    setup_println("  ─────────────────────────────────────────────────────")
+    setup_println("")
+
+    loop (done: bool = false) {
+        if done { break }
+        let line_opt = read_prompt_line("  Do you accept the Terms & Conditions? (yes/no): ")
+        let .Some(raw) = line_opt else {
+            setup_println("\n  Setup cancelled.")
+            return false
+        }
+        if parse_yes_no_strict(raw) is .Some(accepted) {
+            if accepted {
+                setup_println("")
+                setup_println("  ok Terms & Conditions accepted.")
+                return true
+            } else {
+                setup_println("")
+                setup_println("  You must accept the Terms & Conditions to use RadSim.")
+                setup_println("  Exiting.")
+                return false
+            }
+        }
+        setup_println("  Please type 'yes' or 'no'.")
+        continue(false)
+    }
+    false
+}
+
+priv fn step_welcome() -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    setup_clear_screen()
+
+    setup_println("")
+    setup_println("  ██████╗  █████╗ ██████╗ ███████╗██╗███╗   ███╗")
+    setup_println("  ██╔══██╗██╔══██╗██╔══██╗██╔════╝██║████╗ ████║")
+    setup_println("  ██████╔╝███████║██║  ██║███████╗██║██╔████╔██║")
+    setup_println("  ██╔══██╗██╔══██║██║  ██║╚════██║██║██║╚██╔╝██║")
+    setup_println("  ██║  ██║██║  ██║██████╔╝███████║██║██║ ╚═╝ ██║")
+    setup_println("  ╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ╚══════╝╚═╝╚═╝     ╚═╝")
+    setup_println("")
+    setup_println("  ─────────────────────────────────────────────────")
+    setup_println("           Radically Simple Code Generator")
+    setup_println("  ─────────────────────────────────────────────────")
+    setup_println("")
+
+    setup_println("  Welcome! I'm RadSim, your AI coding assistant.")
+    setup_println("")
+    setup_println("  I can help you:")
+    setup_println("    • Write and edit code in any language")
+    setup_println("    • Search and navigate your codebase")
+    setup_println("    • Run shell commands and tests")
+    setup_println("    • Manage git operations")
+    setup_println("    • Fetch documentation from the web")
+    setup_println("")
+
+    let line_opt = read_prompt_line("  What should I call you? ")
+    let .Some(raw) = line_opt else {
+        setup_println("\n  Setup cancelled.")
+        return .None
+    }
+    let trimmed = raw.trim()
+    let name = if trimmed.is_empty() { "Developer" } else { trimmed }
+
+    setup_println("")
+    setup_println("  Nice to meet you, $name! Let's get you set up.")
+    if !setup_pause("Press Enter to continue...") {
+        return .None
+    }
+    .Some(name)
+}
+
+priv fn step_user_profile(config_dir: str, user_name: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    setup_clear_screen()
+    print_header("Tell Me About Yourself")
+
+    setup_println("  $user_name, a few quick questions so I can tailor my help to you.")
+    setup_println("  (All answers are optional — just press Enter to skip any question.)")
+    setup_println("")
+
+    let answered: u64 = 0
+
+    // Question 1: Main focus area
+    setup_println("  1. What's your main development focus?")
+    setup_println("")
+    setup_println("     1) Web development (frontend/fullstack)")
+    setup_println("     2) Data science / ML / AI")
+    setup_println("     3) Backend / APIs")
+    setup_println("     4) DevOps / Automation / scripting")
+    setup_println("     5) Other")
+    setup_println("")
+
+    let q1 = read_prompt_line("  Enter 1-5 [skip]: ")
+    let .Some(q1_raw) = q1 else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let q1_t = q1_raw.trim()
+    let focus = if q1_t == "1" { "web development" }
+        else if q1_t == "2" { "data science / ML" }
+        else if q1_t == "3" { "backend / APIs" }
+        else if q1_t == "4" { "devops / automation" }
+        else if q1_t == "5" { "other" }
+        else { "" }
+    if !focus.is_empty() {
+        let _ok = save_global_memory_preference_at(config_dir, "development_focus", focus)
+        answered += 1
+    }
+
+    // Question 2: Experience level
+    setup_println("")
+    setup_println("  2. What's your experience level with coding?")
+    setup_println("")
+    setup_println("     1) Beginner    — learning as I go")
+    setup_println("     2) Intermediate — comfortable building projects")
+    setup_println("     3) Advanced    — senior / architect level")
+    setup_println("")
+
+    let q2 = read_prompt_line("  Enter 1-3 [skip]: ")
+    let .Some(q2_raw) = q2 else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let q2_t = q2_raw.trim()
+    let level = if q2_t == "1" { "beginner" }
+        else if q2_t == "2" { "intermediate" }
+        else if q2_t == "3" { "advanced" }
+        else { "" }
+    if !level.is_empty() {
+        let _ok = save_global_memory_preference_at(config_dir, "experience_level", level)
+        answered += 1
+    }
+
+    // Question 3: Languages
+    setup_println("")
+    setup_println("  3. What languages do you mostly work in?")
+    setup_println("     (comma-separated, e.g. Python, JavaScript, TypeScript)")
+    setup_println("")
+
+    let q3 = read_prompt_line("  Languages [skip]: ")
+    let .Some(q3_raw) = q3 else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let languages = q3_raw.trim()
+    if !languages.is_empty() {
+        let _ok = save_global_memory_preference_at(config_dir, "languages", languages)
+        answered += 1
+    }
+
+    // Question 4: Response style
+    setup_println("")
+    setup_println("  4. How do you prefer RadSim to respond?")
+    setup_println("")
+    setup_println("     1) Concise  — just the code, minimal explanation")
+    setup_println("     2) Balanced — code with brief context")
+    setup_println("     3) Detailed — explain what and why")
+    setup_println("")
+
+    let q4 = read_prompt_line("  Enter 1-3 [skip]: ")
+    let .Some(q4_raw) = q4 else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let q4_t = q4_raw.trim()
+    let style = if q4_t == "1" { "concise" }
+        else if q4_t == "2" { "balanced" }
+        else if q4_t == "3" { "detailed" }
+        else { "" }
+    if !style.is_empty() {
+        let _ok = save_global_memory_preference_at(config_dir, "response_style", style)
+        answered += 1
+    }
+
+    // Question 5: Dev environment / OS
+    setup_println("")
+    setup_println("  5. What's your primary development environment?")
+    setup_println("")
+    setup_println("     1) macOS")
+    setup_println("     2) Linux")
+    setup_println("     3) Windows (WSL)")
+    setup_println("     4) Windows (native)")
+    setup_println("     5) Cloud IDE (Codespaces, Gitpod, etc.)")
+    setup_println("")
+
+    let q5 = read_prompt_line("  Enter 1-5 [skip]: ")
+    let .Some(q5_raw) = q5 else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let q5_t = q5_raw.trim()
+    let env_name = if q5_t == "1" { "macOS" }
+        else if q5_t == "2" { "Linux" }
+        else if q5_t == "3" { "Windows (WSL)" }
+        else if q5_t == "4" { "Windows (native)" }
+        else if q5_t == "5" { "Cloud IDE" }
+        else { "" }
+    if !env_name.is_empty() {
+        let _ok = save_global_memory_preference_at(config_dir, "dev_environment", env_name)
+        answered += 1
+    }
+
+    // Question 6: Testing approach
+    setup_println("")
+    setup_println("  6. How do you approach testing?")
+    setup_println("")
+    setup_println("     1) I don't write tests yet")
+    setup_println("     2) Light testing (happy path only)")
+    setup_println("     3) Thorough testing (unit + integration)")
+    setup_println("     4) TDD (test-driven development)")
+    setup_println("")
+
+    let q6 = read_prompt_line("  Enter 1-4 [skip]: ")
+    let .Some(q6_raw) = q6 else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let q6_t = q6_raw.trim()
+    let test_approach = if q6_t == "1" { "no tests yet" }
+        else if q6_t == "2" { "light testing" }
+        else if q6_t == "3" { "thorough testing" }
+        else if q6_t == "4" { "TDD" }
+        else { "" }
+    if !test_approach.is_empty() {
+        let _ok = save_global_memory_preference_at(config_dir, "testing_approach", test_approach)
+        answered += 1
+    }
+
+    // Question 7: Current project (optional)
+    setup_println("")
+    setup_println("  7. What are you building right now? (optional)")
+    setup_println("     (e.g. a SaaS app, automation scripts, ML pipeline)")
+    setup_println("")
+
+    let q7 = read_prompt_line("  Current project [skip]: ")
+    let .Some(q7_raw) = q7 else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let project = q7_raw.trim()
+    if !project.is_empty() {
+        let _ok = save_global_memory_preference_at(config_dir, "current_project", project)
+        answered += 1
+    }
+
+    // Summary
+    setup_println("")
+    if answered > 0 {
+        let suffix = if answered != 1 { "s" } else { "" }
+        setup_println("  Profile saved! ($answered preference$suffix recorded)")
+    } else {
+        setup_println("  No worries! You can update preferences anytime with /memory.")
+    }
+    setup_pause("Press Enter to continue...")
+}
+
+priv fn step_provider_intro() -> bool needs { std.sys.Process, std.sys.Stdio } {
+    setup_clear_screen()
+    print_header("Step 1 of 6: Choose Your AI Provider")
+
+    setup_println("  RadSim works with multiple AI providers.")
+    setup_println("  Each has different strengths and pricing:")
+    setup_println("")
+
+    setup_println("  • OpenRouter")
+    setup_println("    Recommended — free models, multiple providers")
+    setup_println("    Pricing: $0–0.50/M tokens")
+    setup_println("")
+
+    setup_println("  • GPT-5 (OpenAI)")
+    setup_println("    Versatile, multimodal, fast")
+    setup_println("    Pricing: $1-15/M tokens")
+    setup_println("")
+
+    setup_println("  • Claude (Anthropic)")
+    setup_println("    Great for coding, reasoning, safety")
+    setup_println("    Pricing: $3-15/M tokens")
+    setup_println("")
+
+    setup_println("  • ChatGPT subscription")
+    setup_println("    Sign in instead of paying per token; Codex runs the session")
+    setup_println("    Pricing: Included in your ChatGPT plan")
+    setup_println("")
+
+    setup_pause("Press Enter to continue...")
+}
+
+priv fn step_select_provider() -> Option<(str, str)> needs { std.sys.Process, std.sys.Stdio } {
+    setup_clear_screen()
+    print_header("Step 2 of 6: Select Provider & Model")
+
+    setup_println("  Choose your preferred AI provider:")
+    setup_println("")
+    setup_println("    1. OpenRouter               - Recommended (free models, cheapest)")
+    setup_println("    2. GPT-5 (OpenAI)           - Versatile & fast")
+    setup_println("    3. Claude (Anthropic)       - Best for coding")
+    setup_println("    4. ChatGPT subscription     - Sign in, no API key")
+    setup_println("")
+
+    let provider = ""
+    loop (picked: bool = false) {
+        if picked { break }
+        let line_opt = read_prompt_line("  Enter 1-4 [1]: ")
+        let .Some(raw) = line_opt else {
+            setup_println("\n  Setup cancelled.")
+            return .None
+        }
+        if parse_provider_choice(raw) is .Some(p) {
+            if p == "chatgpt" {
+                setup_println("  ChatGPT subscription sign-in is not available in radsim-blood. Please choose 1-3.")
+                continue(false)
+            }
+            provider = p
+            break
+        }
+        setup_println("  Invalid choice. Please enter 1-4.")
+        continue(false)
+    }
+
+    let ptitle = provider_title(provider)
+    setup_println("")
+    setup_println("  Great! Now choose a $ptitle model:")
+    setup_println("")
+
+    let models = setup_models_for_provider(provider)
+    for i in 0..models.len() {
+        let num = i + 1
+        setup_println("    $num. ${models[i].label}")
+    }
+    setup_println("")
+
+    let chosen_id = ""
+    let chosen_label = ""
+    let max_n = models.len()
+    loop (picked: bool = false) {
+        if picked { break }
+        let line_opt = read_prompt_line("  Enter 1-$max_n [1]: ")
+        let .Some(raw) = line_opt else {
+            setup_println("\n  Setup cancelled.")
+            return .None
+        }
+        if parse_index_choice(raw, max_n, 1) is .Some(idx) {
+            chosen_id = models[idx].id.clone()
+            chosen_label = models[idx].label.clone()
+            break
+        }
+        setup_println("  Invalid choice. Please enter 1-$max_n.")
+        continue(false)
+    }
+
+    setup_println("")
+    setup_println("  ok Selected: $ptitle / $chosen_label")
+    if !setup_pause("Press Enter to continue...") {
+        return .None
+    }
+
+    .Some((provider, chosen_id))
+}
+
+/// Returns:
+///   .Some(key) if a valid key was found or saved,
+///   .Some("") if user skipped / entered invalid key / chose blank .env (caller prints "Please add your API key..."),
+///   .None if user cancelled via EOF/Ctrl+C.
+priv fn step_api_key(config_dir: str, provider: str) -> Option<str> needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    setup_clear_screen()
+    print_header("Step 3 of 6: API Key Setup")
+
+    let url = provider_url(provider)
+    let env_var_name = provider_env_var_name(provider)
+    let env_file_path = std.path.join(config_dir, ".env")
+
+    // Check if key already exists (env var first, then ~/.radsim/.env)
+    let existing_key = ""
+    if std.sys.Env.var(env_var_name) is .Some(v) {
+        if is_valid_api_key_value(v) {
+            existing_key = v
+        }
+    }
+    if existing_key.is_empty() {
+        let dotenv = read_dotenv_at(config_dir)
+        if dotenv.get_cloned(env_var_name) is .Some(v) {
+            if is_valid_api_key_value(v) {
+                existing_key = v
+            }
+        }
+    }
+
+    if !existing_key.is_empty() {
+        setup_println("  ok Found existing $env_var_name")
+        setup_println("")
+        setup_println("  Your API key is already configured!")
+        if !setup_pause("Press Enter to continue...") {
+            return .None
+        }
+        return .Some(existing_key)
+    }
+
+    setup_println("  To use RadSim, you need an API key from your provider.")
+    setup_println("")
+    setup_println("  1. Go to: $url")
+    setup_println("  2. Create a new API key")
+    setup_println("  3. Copy the key")
+    setup_println("")
+    setup_println("  [api key] For security, you have three options:")
+    setup_println("")
+    setup_println("  Option A: Paste your key now (stored securely in ~/.radsim/.env)")
+    setup_println("  Option B: Create a blank .env file (you fill in the key yourself)")
+    setup_println("  Option C: Skip for now (add key manually later)")
+    setup_println("")
+
+    let choice_opt = read_prompt_line("  Enter choice (a/b/c) [a]: ")
+    let .Some(choice_raw) = choice_opt else {
+        setup_println("\n  Setup cancelled.")
+        return .None
+    }
+    let opt = parse_api_key_option(choice_raw)
+
+    if opt == "b" {
+        try { std.sys.Fs.make_dir_all(config_dir)? } catch { std.sys.IoError { .. } => () }
+        let existing_dotenv = read_dotenv_at(config_dir)
+        let existing_keys = collect_preserved_keys(existing_dotenv)
+        let content = render_env_file_blank(provider, env_var_name, url, existing_keys)
+        let _ok = write_secure_file_0600(env_file_path, content)
+
+        setup_println("")
+        setup_println("  ok Blank .env file created at:")
+        setup_println("    $env_file_path")
+        setup_println("")
+        setup_println("  Next steps:")
+        setup_println("  1. Open $env_file_path in your text editor")
+        setup_println("  2. Paste your API key between the quotes on the $env_var_name line")
+        setup_println("  3. Save the file and run 'radsim' again")
+        if !setup_pause("Press Enter to continue...") {
+            return .None
+        }
+        return .Some("")
+    }
+
+    if opt == "a" || opt.starts_with("key:") {
+        let api_key_input = if opt == "a" {
+            setup_println("")
+            let k_opt = read_prompt_line("  Paste your API key: ")
+            let .Some(k_raw) = k_opt else {
+                setup_println("\n  Setup cancelled.")
+                return .None
+            }
+            k_raw.trim()
+        } else {
+            opt[4..].clone()
+        }
+
+        if api_key_input.is_empty() {
+            setup_println("")
+            setup_println("  No key entered. You can add it later to ~/.radsim/.env")
+            if !setup_pause("Press Enter to continue...") {
+                return .None
+            }
+            return .Some("")
+        }
+
+        if api_key_input.len() < 20 {
+            setup_println("")
+            setup_println("  warning: That doesn't look like a valid API key.")
+            setup_println("  You can add it later to ~/.radsim/.env")
+            if !setup_pause("Press Enter to continue...") {
+                return .None
+            }
+            return .Some("")
+        }
+
+        try { std.sys.Fs.make_dir_all(config_dir)? } catch { std.sys.IoError { .. } => () }
+        let existing_dotenv = read_dotenv_at(config_dir)
+        let keys = upsert_env_key(collect_preserved_keys(existing_dotenv), env_var_name, api_key_input)
+        let content = render_env_file_step_a(provider, keys)
+        let _ok = write_secure_file_0600(env_file_path, content)
+
+        setup_println("")
+        setup_println("  ok API key saved securely to ~/.radsim/.env")
+        if !setup_pause("Press Enter to continue...") {
+            return .None
+        }
+        return .Some(api_key_input)
+    }
+
+    // Option C: Skip
+    setup_println("")
+    setup_println("  No problem! You can add it later:")
+    setup_println("  1. Open: $env_file_path")
+    setup_println("  2. Add: $env_var_name=\"your-key-here\"")
+    setup_println("")
+    setup_println("  Then run 'radsim' again.")
+    if !setup_pause("Press Enter to continue...") {
+        return .None
+    }
+    .Some("")
+}
+
+priv fn step_settings(config_dir: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    setup_clear_screen()
+    print_header("Step 4 of 6: Preferences")
+
+    setup_println("  Let's configure a few preferences:")
+    setup_println("")
+
+    // Auto-confirm
+    setup_println("  1. Auto-confirm file writes?")
+    setup_println("     (Skip confirmation for each file the AI creates)")
+    setup_println("")
+    setup_println("     y = Yes, auto-confirm (faster, less safe)")
+    setup_println("     n = No, ask me each time (default, recommended)")
+    setup_println("")
+
+    let ac_opt = read_prompt_line("  Auto-confirm? [n]: ")
+    let .Some(ac_raw) = ac_opt else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let auto_confirm = parse_yes_default_no(ac_raw)
+
+    // Verbose mode
+    setup_println("")
+    setup_println("  2. Verbose mode?")
+    setup_println("     (Show detailed info about what the AI is doing)")
+    setup_println("")
+
+    let vb_opt = read_prompt_line("  Verbose mode? [n]: ")
+    let .Some(vb_raw) = vb_opt else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let verbose = parse_yes_default_no(vb_raw)
+
+    // Token budget
+    setup_println("")
+    setup_println("  3. Session token budget?")
+    setup_println("     (Limit tokens per session to control costs)")
+    setup_println("")
+    setup_println("     0 = Unlimited (default)")
+    setup_println("     500000 = ~$1.50 per session with Claude Sonnet")
+    setup_println("")
+
+    let bg_opt = read_prompt_line("  Token budget [0]: ")
+    let .Some(bg_raw) = bg_opt else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    let budget: u64 = parse_u64_digits(bg_raw) ?? 0
+
+    let patches: Vec<JsonFieldPair> = [
+        JsonFieldPair { key: "auto_confirm", raw_value: if auto_confirm { "true" } else { "false" } },
+        JsonFieldPair { key: "verbose", raw_value: if verbose { "true" } else { "false" } },
+        JsonFieldPair { key: "max_session_input_tokens", raw_value: "$budget" },
+    ]
+    let _ok = update_settings_json_at(config_dir, patches)
+
+    setup_println("")
+    setup_println("  ok Preferences saved!")
+    setup_pause("Press Enter to continue...")
+}
+
+priv fn step_appearance(config_dir: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    setup_clear_screen()
+    print_header("Step 5 of 6: Appearance")
+
+    setup_println("  Pick a color palette for RadSim's terminal UI.")
+    setup_println("  (You can change it anytime with /theme.)")
+    setup_println("")
+
+    let palettes = setup_palettes()
+    for i in 0..palettes.len() {
+        let num = i + 1
+        setup_println("    $num. ${palettes[i].label}")
+        setup_println("       ${palettes[i].description}")
+    }
+    setup_println("")
+
+    let pal_opt = read_prompt_line("  Enter 1-${palettes.len()} [2 = Soft Neon]: ")
+    let .Some(pal_raw) = pal_opt else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    if parse_index_choice(pal_raw, palettes.len(), 2) is .Some(idx) {
+        let chosen = palettes[idx]
+        let _ok = update_settings_json_at(config_dir, [
+            JsonFieldPair { key: "theme_palette", raw_value: json_encode_str(chosen.key) },
+        ])
+        setup_println("\n  ok Palette: ${chosen.label}")
+    }
+
+    setup_println("")
+    setup_println("  Now pick a font/glyph profile.")
+    setup_println("  Nerd Font = best visuals but requires a patched terminal font.")
+    setup_println("  Unicode = safe default. ASCII = maximum compatibility.")
+    setup_println("  (You can change it anytime with /font.)")
+    setup_println("")
+
+    let profiles = setup_font_profiles()
+    for i in 0..profiles.len() {
+        let num = i + 1
+        setup_println("    $num. ${profiles[i].label}")
+        setup_println("       ${profiles[i].description}")
+    }
+    setup_println("")
+
+    let fp_opt = read_prompt_line("  Enter 1-${profiles.len()} [2 = Unicode]: ")
+    let .Some(fp_raw) = fp_opt else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    if parse_index_choice(fp_raw, profiles.len(), 2) is .Some(idx) {
+        let chosen = profiles[idx]
+        let _ok = update_settings_json_at(config_dir, [
+            JsonFieldPair { key: "theme_font_profile", raw_value: json_encode_str(chosen.key) },
+        ])
+        setup_println("\n  ok Font profile: ${chosen.label}")
+    }
+
+    setup_println("")
+    setup_println("  Finally, pick an animation level.")
+    setup_println("  Full = animated spinner and tool updates.")
+    setup_println("  Subtle = static status line and in-place tool updates.")
+    setup_println("  Off = final output only.")
+    setup_println("  (You can change it anytime with /animations.)")
+    setup_println("")
+
+    let levels = setup_animation_levels()
+    for i in 0..levels.len() {
+        let num = i + 1
+        setup_println("    $num. ${levels[i]}")
+    }
+    setup_println("")
+
+    let anim_opt = read_prompt_line("  Enter 1-${levels.len()} [2 = subtle]: ")
+    let .Some(anim_raw) = anim_opt else {
+        setup_println("\n  Setup cancelled.")
+        return false
+    }
+    if parse_index_choice(anim_raw, levels.len(), 2) is .Some(idx) {
+        let chosen = levels[idx]
+        let _ok = update_settings_json_at(config_dir, [
+            JsonFieldPair { key: "animation_level", raw_value: json_encode_str(chosen) },
+        ])
+        setup_println("\n  ok Animation level: $chosen")
+    }
+
+    setup_pause("Press Enter to continue...")
+}
+
+priv fn step_tutorial() -> bool needs { std.sys.Process, std.sys.Stdio } {
+    setup_clear_screen()
+    print_header("Step 6 of 6: Quick Start Guide")
+
+    setup_println("  Here's how to use RadSim:")
+    setup_println("")
+    setup_println("  ┌─────────────────────────────────────────────────┐")
+    setup_println("  │  BASIC USAGE                                    │")
+    setup_println("  ├─────────────────────────────────────────────────┤")
+    setup_println("  │  Just type what you want to do:                 │")
+    setup_println("  │                                                 │")
+    setup_println("  │  > Create a Python function to validate emails  │")
+    setup_println("  │  > Fix the bug in src/utils.py                  │")
+    setup_println("  │  > Add error handling to this code              │")
+    setup_println("  └─────────────────────────────────────────────────┘")
+    setup_println("")
+
+    if !setup_pause("Press Enter to continue...") { return false }
+
+    setup_clear_screen()
+    print_header("Quick Start Guide")
+
+    setup_println("  ┌─────────────────────────────────────────────────┐")
+    setup_println("  │  USEFUL COMMANDS                                │")
+    setup_println("  ├─────────────────────────────────────────────────┤")
+    setup_println("  │  /help        - Show all commands               │")
+    setup_println("  │  /tools       - List available tools            │")
+    setup_println("  │  /switch      - Change AI provider/model        │")
+    setup_println("  │  /clear       - Clear conversation history      │")
+    setup_println("  │  /teach       - Toggle teaching mode            │")
+    setup_println("  │  /exit        - Exit RadSim                     │")
+    setup_println("  └─────────────────────────────────────────────────┘")
+    setup_println("")
+
+    if !setup_pause("Press Enter to continue...") { return false }
+
+    setup_clear_screen()
+    print_header("Quick Start Guide")
+
+    setup_println("  ┌─────────────────────────────────────────────────┐")
+    setup_println("  │  SAFETY FEATURES                                │")
+    setup_println("  ├─────────────────────────────────────────────────┤")
+    setup_println("  │  • RadSim asks before writing/deleting files    │")
+    setup_println("  │  • Press Esc or Ctrl+C to cancel any operation  │")
+    setup_println("  │  • Double Ctrl+C = Emergency hard stop          │")
+    setup_println("  │  • Type /kill to immediately stop the agent     │")
+    setup_println("  │  • /reset budget clears token limits            │")
+    setup_println("  └─────────────────────────────────────────────────┘")
+    setup_println("")
+
+    setup_pause("Press Enter to continue...")
+}
+
+priv fn step_complete(config_dir: str, user_name: str, provider: str, model: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    setup_clear_screen()
+    print_header("Setup Complete!")
+
+    let ptitle = provider_title(provider)
+    let shown_model = if model.is_empty() { "chosen after you sign in" } else { model.clone() }
+
+    setup_println("  You're all set, $user_name!")
+    setup_println("")
+    setup_println("  Your configuration:")
+    setup_println("    Provider: $ptitle")
+    setup_println("    Model:    $shown_model")
+    setup_println("    Config:   ~/.radsim/")
+    setup_println("")
+    setup_println("  ┌─────────────────────────────────────────────────┐")
+    setup_println("  │  Ready to code! Just type your request below.  │")
+    setup_println("  │                                                 │")
+    setup_println("  │  Example: Create a hello world Flask app        │")
+    setup_println("  └─────────────────────────────────────────────────┘")
+    setup_println("")
+
+    let _ok1 = write_onboarding_complete_at(config_dir, user_name)
+    let _ok2 = save_global_memory_preference_at(config_dir, "name", user_name)
+}
+
+/// Run the full interactive onboarding wizard.
+/// Returns .Some(SetupResult) on completion, or .None if cancelled/declined/skipped.
+pub fn run_onboarding() -> Option<SetupResult> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let config_dir = match radsim_config_dir() {
+        .Some(d) => d,
+        .None => ".radsim",
+    }
+
+    // Step 0: Terms & Conditions (only if terms_accepted.json missing)
+    let terms_file = std.path.join(config_dir, "terms_accepted.json")
+    if !file_exists(terms_file) {
+        if !step_terms_and_conditions() {
+            return .None
+        }
+        let _ok = write_terms_accepted_at(config_dir, "")
+    }
+
+    // Step 1: Welcome
+    let user_name = match step_welcome() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+
+    // Step 2: User profile
+    if !step_user_profile(config_dir, user_name) {
+        return .None
+    }
+
+    // Step 3: Provider intro
+    if !step_provider_intro() {
+        return .None
+    }
+
+    // Step 4: Select provider & model
+    let (provider, model) = match step_select_provider() {
+        .Some(pm) => pm,
+        .None => return .None,
+    }
+
+    // Step 5: API key
+    let api_key = match step_api_key(config_dir, provider) {
+        .Some(k) => k,
+        .None => return .None,
+    }
+
+    if api_key.is_empty() {
+        setup_println("")
+        setup_println("  Please add your API key and run 'radsim' again.")
+        setup_println("")
+        return .None
+    }
+
+    // Step 6: Settings
+    if !step_settings(config_dir) {
+        return .None
+    }
+
+    // Step 7: Appearance
+    if !step_appearance(config_dir) {
+        return .None
+    }
+
+    // Step 8: Tutorial
+    if !step_tutorial() {
+        return .None
+    }
+
+    // Step 9: Complete
+    step_complete(config_dir, user_name, provider, model)
+
+    // Save final config (.env + settings.json last_provider / last_model)
+    let _ok_env = write_env_file_at(config_dir, provider, model, api_key)
+    let _ok_last = update_settings_json_at(config_dir, [
+        JsonFieldPair { key: "last_provider", raw_value: json_encode_str(provider) },
+        JsonFieldPair { key: "last_model", raw_value: json_encode_str(model) },
+    ])
+
+    .Some(SetupResult {
+        api_key: api_key,
+        provider: provider,
+        model: model,
+    })
+}

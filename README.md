@@ -53,11 +53,10 @@ If `radsim-blood` isn't found, add `~/.local/bin` to your `PATH`: `export PATH="
 
 ## Run
 
-Set your OpenRouter API key (or use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `RUNPOD_API_KEY` with `--provider`):
-
 ```sh
-export OPENROUTER_API_KEY=your_key
 radsim-blood
 ```
+
+The first time you run `radsim-blood`, the same setup wizard as Python RadSim walks you through accepting the terms, choosing a provider and model, and pasting your API key. It saves the key to `~/.radsim/.env` and goes straight into the `radsim>` prompt. You can also export `OPENROUTER_API_KEY` directly (or `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `RUNPOD_API_KEY` with `--provider`). Run `radsim-blood --setup` or type `/setup` to run the wizard again.
 
 Blood 0.0.19 is pre-alpha and its TLS is unaudited, so treat this as experimental.
