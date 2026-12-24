@@ -452,8 +452,51 @@ test "tool schema JSON is valid for openai and anthropic" {
     assert oai.contains("\"type\":\"function\"")
     assert oai.contains("\"read_file\"")
     assert oai.contains("\"multi_edit\"")
+    assert oai.contains("\"memory\"")
+    assert oai.contains("\"blood_self\"")
     assert ant.contains("\"input_schema\"")
     assert ant.contains("\"submit_completion\"")
+}
+
+test "memory tool builds bbb CLI arguments and validates actions" {
+    let a = build_memory_cli_args("{\"action\":\"remember\",\"content\":\"Blood is native\",\"subject\":\"Blood\",\"predicate\":\"is\",\"object\":\"native\"}", "/tmp/bbb-data")
+    assert a.error.is_empty()
+    assert a.args.len() >= 2 && a.args[0] == "--data" && a.args[1] == "/tmp/bbb-data"
+    assert a.args.contains("remember") && a.args.contains("Blood is native")
+    assert a.args.contains("--subject") && a.args.contains("--predicate") && a.args.contains("--object")
+
+    let r = build_memory_cli_args("{\"action\":\"recall\",\"query\":\"native\",\"limit\":3,\"token_budget\":500}", "/tmp/bbb-data")
+    assert r.error.is_empty()
+    assert r.args.contains("recall") && r.args.contains("native")
+    assert r.args.contains("--limit") && r.args.contains("3")
+    assert r.args.contains("--budget") && r.args.contains("500")
+
+    let bad = build_memory_cli_args("{\"action\":\"nope\"}", "/tmp/bbb-data")
+    assert !bad.error.is_empty()
+    let missing = build_memory_cli_args("{\"action\":\"remember\"}", "/tmp/bbb-data")
+    assert !missing.error.is_empty()
+    let recall_missing = build_memory_cli_args("{\"action\":\"recall\"}", "/tmp/bbb-data")
+    assert !recall_missing.error.is_empty()
+}
+
+test "blood_self status reports self-hosting layout" {
+    provide { std.sys.Host } {
+        let cfg = Config {
+            provider: .OpenRouter,
+            model: DEFAULT_OPENROUTER_MODEL,
+            api_key: "",
+            base_url: "http://127.0.0.1:9999/v1",
+            print_mode: true,
+        }
+        let state = ToolState {}
+        let r = execute_tool("blood_self", "{\"action\":\"status\"}", cfg, mut state)
+        assert r.ok
+        assert r.output.contains("RadSim Blood self-hosting status")
+        assert r.output.contains("BBB memory binary")
+        assert r.output.contains("blood check app/")
+        let r_bad = execute_tool("blood_self", "{\"action\":\"explode\"}", cfg, mut state)
+        assert !r_bad.ok && r_bad.output.contains("unknown action")
+    }
 }
 
 // ── Tool execution tests (hermetic TempDir) ─────────────────────────────────

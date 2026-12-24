@@ -155,12 +155,35 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     /tools             List available tools
     /cost, /usage      Show token usage meter & sparkline
     /tasks             Show live task panel
+    /memory [query]    Show BBB memory stats or recall memories
+    /self [status|check|test|build]  Inspect or rebuild RadSim Blood itself
     /clear             Clear conversation history
     /save              Save session JSON now
     /setup, /onboarding Re-run the interactive setup wizard
     /banner            Replay animated procedural banner
     /exit, /quit       Save session and exit
 """)
+        return true
+    }
+
+    if trimmed == "/memory" || trimmed.starts_with("/memory ") {
+        let rest = if trimmed.len() > 7 { trimmed[7..].trim() } else { "" }
+        let args_json = if rest.is_empty() {
+            "{\"action\":\"stats\"}"
+        } else {
+            "{\"action\":\"recall\",\"query\":${json_quote(rest)}}"
+        }
+        let res = run_memory_tool(args_json, sess.cwd)
+        write_stdout(res.output)
+        if !res.output.ends_with("\n") { write_stdout("\n") }
+        return true
+    }
+
+    if trimmed == "/self" || trimmed.starts_with("/self ") {
+        let action = if trimmed.len() > 5 { trimmed[5..].trim() } else { "" }
+        let res = run_blood_self(action, sess.cwd)
+        write_stdout(res.output)
+        if !res.output.ends_with("\n") { write_stdout("\n") }
         return true
     }
 

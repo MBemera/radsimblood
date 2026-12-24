@@ -17,6 +17,7 @@ export PATH=/home/box/.blood/bin:$PATH
 export BLOOD_CC=/home/box/.blood/bin/blood-cc-lld
 
 # Build optimized, stripped release binary -> blood/bin/radsim-blood
+# Also builds the vendored Blood Brain Barrier memory binary -> blood/bin/bbb
 ./build.sh
 
 # Run Blood unit tests, typecheck, and lint
@@ -83,10 +84,12 @@ Build: `./build.sh` = `blood build --release --opt z --lto thin` followed by `st
 - **Providers & Auth:** OpenAI-compatible `/chat/completions` for **OpenRouter** (default `https://openrouter.ai/api/v1`), **OpenAI** (`https://api.openai.com/v1`), and **RunPod/vLLM** (`RUNPOD_BASE_URL` / `RADSIM_BASE_URL`); **Anthropic Messages API** (`/v1/messages`) for `claude`. Key lookup follows `--api-key` -> `RADSIM_API_KEY` -> provider env var (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `RUNPOD_API_KEY`) -> `~/.radsim/.env`.
 - **Agent Loop & Streaming:** Multi-turn tool-calling loop with SSE (`text/event-stream`) and non-streaming JSON parsers for both OpenAI-compatible and Anthropic formats, plus system prompt (`RADSIM_BASE_SYSTEM_PROMPT`) and provenance-wrapped context file loading (`AGENTS.md`, `CLAUDE.md`, `RADSIM.md`, `~/.agents/AGENTS.md`, `--context-file`).
 - **HTTP Resilience:** Chat requests use a 10s connect, 120s headers, 120s idle and no total-cap timeout so long-running/reasoning streams are not cut off, and transient failures (connection resets, connect/header/total timeouts, `429`, `5xx`) are retried up to 4 attempts with capped exponential backoff and jitter.
-- **Core Tools (17):** `read_file`, `read_many_files`, `write_file`, `replace_in_file`, `multi_edit`, `list_directory`, `create_directory`, `glob_files`, `grep_search` (real regular expressions via vendored pure-Blood `pkg/regex`, plus `file_pattern` glob filtering, `ignore_case`, `context_lines`, and `output_mode`), `search_files`, `run_shell_command`, `git_status`, `git_diff`, `git_log`, `todo_read`, `todo_write`, `submit_completion`.
+- **Core Tools (19):** `read_file`, `read_many_files`, `write_file`, `replace_in_file`, `multi_edit`, `list_directory`, `create_directory`, `glob_files`, `grep_search` (real regular expressions via vendored pure-Blood `pkg/regex`, plus `file_pattern` glob filtering, `ignore_case`, `context_lines`, and `output_mode`), `search_files`, `run_shell_command`, `git_status`, `git_diff`, `git_log`, `todo_read`, `todo_write`, `submit_completion`, `memory` (Blood Brain Barrier persistent temporal memory), and `blood_self` (Blood self-hosting status/check/test/build).
+- **Self-Hosting & Blood Language Awareness:** The system prompt identifies RadSim Blood as a Blood 0.0.19 program, surfaces its source checkout path, and explicitly authorizes autonomous self-evolution in Blood. `blood_self` runs `blood check app/`, `blood test app/radsim_tests.blood`, and `./build.sh` from any cwd; the build script rebuilds atomically so a running agent can rebuild itself and pick up the new binary on restart. `blood guide`, `blood guide std`, and `blood guide list` are available for exact Blood syntax/stdlib lookup.
+- **Blood Brain Barrier Memory Integration:** The `MBemera/blood-brain-barrier` repository is vendored under `vendor/blood-brain-barrier` (upstream commit `e2c6aa4`) and built into `blood/bin/bbb`. The `memory` tool exposes `remember`, `observe`, `recall`, `history`, `forget`, `consolidate`, and `stats` with local persistence under `~/.radsim/blood-brain-barrier` (override with `BBB_DATA` or `RADSIM_BBB_BIN`). The system prompt teaches the agent to recall before substantial work and remember durable non-secret facts, preferences, and self-improvement lessons.
 - **Tool/Search Performance:** Directory walks canonicalize the search root once and check secret names without per-file `Fs.resolve` calls, glob matching uses non-backtracking dynamic programming, `grep_search` stops content-mode scanning after its 200-line cap, tool schemas are built once per session, and `--print` mode skips diff preview generation it would never display.
 - **Safety Guardrails:** Catastrophic shell command blocking (`rm -rf /`, `rm -rf /*`, `mkfs.*`, `dd of=/dev/*`, fork bomb, `chmod -R 777 /`, `> /dev/sda`, `shutdown`/`reboot`); canonical-path secret-read protection on `read_file` and `read_many_files` (`.env`, `.env.*`, `*.env`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.keystore`, `*.jks`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials`, `credentials.json`, `secrets.json`, `service-account*.json`, and files under `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/`.gcloud`) requiring explicit non-bypassable terminal confirmation even with `--yes` and refusing in `--print` / non-TTY mode; secret-file skipping in `glob_files`, `grep_search`, and `search_files`; unconditional canonical-path write/edit/mkdir protection anywhere under `~/.radsim`; `--safe` secret-pattern blocking and interactive `[y/N]` confirmation prompts.
-- **Interactive REPL & Sessions:** Slash commands (`/help`, `/exit`, `/quit`, `/clear`, `/model [ID]`, `/tools`, `/cost`, `/usage`, `/tasks`, `/banner`, `/save`), plus JSON session persistence in `~/.radsim/sessions/` for `--continue` and `--session`.
+- **Interactive REPL & Sessions:** Slash commands (`/help`, `/exit`, `/quit`, `/clear`, `/model [ID]`, `/tools`, `/cost`, `/usage`, `/tasks`, `/memory [query]`, `/self [status|check|test|build]`, `/banner`, `/save`), plus JSON session persistence in `~/.radsim/sessions/` for `--continue` and `--session`.
 
 ### Partial
 - **SSE Streaming Transport:** SSE response bodies (`data: {...}\n\n` ... `data: [DONE]`) are parsed with full delta assembly for text and tool calls over `http.ClientFetch` (buffered HTTP/1.1 response body); incremental token-by-token live stdout flushing via `http.HttpStream` is not yet wired.
@@ -116,7 +119,7 @@ Built using vendored pure-Blood packages (`motion`, `timeline`, `image`, `diff`)
 ## Project Layout
 
 ```text
-build.sh                        # Release build script -> blood/bin/radsim-blood
+build.sh                        # Release build -> blood/bin/radsim-blood + blood/bin/bbb (atomic replace)
 README-BLOOD.md                 # This document
 blood/
   workspace.blood               # Blood workspace manifest
@@ -124,20 +127,25 @@ blood/
     package.blood               # radsim_blood package manifest & capability grants
     main.blood                  # CLI entrypoint & dispatch
     config.blood                # CLI parser, provider config, .env loader, model catalog
-    prompts.blood               # System prompt & AGENTS.md/CLAUDE.md/RADSIM.md loader
+    prompts.blood               # System prompt: Blood awareness, self-evolution, memory protocol
     safety.blood                # Catastrophic command & path safety guardrails
-    tools.blood                 # 17 core tools + OpenAI/Anthropic JSON schemas + colored diffs
+    tools.blood                 # 19 core tools + OpenAI/Anthropic JSON schemas + colored diffs
+    memory.blood                # Blood Brain Barrier (bbb) memory tool + binary/data discovery
+    selfdev.blood               # Self-hosting source discovery, status, Blood check/test/build
     api.blood                   # OpenAI/OpenRouter/RunPod & Anthropic HTTP + SSE parsers
     graphics.blood              # Procedural emblem, Kitty/TrueColor banner, widgets, scene export
     session.blood               # Session JSON save/load (--continue, --session)
     agent.blood                 # Multi-turn agent loop & interactive REPL
-    radsim_tests.blood          # 21 Blood unit tests
+    radsim_tests.blood          # 31 Blood unit tests
   lib/                          # Minimal vendored Blood packages (non-test sources only)
     motion/ timeline/ image/ diff/ regex/ schedule/ tls/ tls_io/ http/
   mock/
     mock_server.py              # Local mock OpenAI-compatible server for E2E testing
   bin/
     radsim-blood                # Compiled release binary (generated by ./build.sh)
+    bbb                         # Compiled Blood Brain Barrier binary (generated by ./build.sh)
+vendor/
+  blood-brain-barrier/          # Vendored MBemera/blood-brain-barrier source (commit e2c6aa4)
 ```
 
 ## Blood 0.0.19 Caveats

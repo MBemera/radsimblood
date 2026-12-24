@@ -1,0 +1,110 @@
+namespace radsim_blood
+
+priv fn selfdev_parent(path: str) -> str {
+    try { std.path.parent(path)? } catch { NotFound { .. } => "" }
+}
+
+priv fn selfdev_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Return the RadSim Blood source repository root, or "" when it cannot be found.
+pub fn self_source_dir(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("RADSIM_SOURCE_DIR") is .Some(raw) {
+        let d = raw.trim().clone()
+        if selfdev_looks_like_repo(d) {
+            return d
+        }
+    }
+    let exe = try { std.sys.Fs.resolve("/proc/self/exe")? } catch {
+        std.sys.IoError { .. } => "",
+    }
+    if !exe.is_empty() {
+        // <repo>/blood/bin/radsim-blood -> <repo>
+        let bin_dir = selfdev_parent(exe)
+        let blood_dir = selfdev_parent(bin_dir)
+        let repo_dir = selfdev_parent(blood_dir)
+        if selfdev_looks_like_repo(repo_dir) {
+            return repo_dir
+        }
+    }
+    if selfdev_looks_like_repo(cwd.trim()) {
+        return cwd.trim().clone()
+    }
+    ""
+}
+
+priv fn selfdev_looks_like_repo(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    selfdev_exists(std.path.join(dir, "blood/app/main.blood"))
+        && selfdev_exists(std.path.join(dir, "build.sh"))
+}
+
+pub fn self_exe_path() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve("/proc/self/exe")? } catch {
+        std.sys.IoError { .. } => "",
+    }
+}
+
+pub fn self_status_text(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let src = self_source_dir(cwd)
+    let exe = self_exe_path()
+    let bbb = find_bbb_binary()
+    let out = "RadSim Blood self-hosting status\n"
+    if src.is_empty() {
+        out.push("Source repository: (not found; set RADSIM_SOURCE_DIR to the radsim-blood checkout)\n")
+    } else {
+        out.push("Source repository: $src\n")
+        out.push("Blood source: ${src}/blood/app/*.blood\n")
+        out.push("Blood libraries: ${src}/blood/lib/*\n")
+    }
+    if exe.is_empty() {
+        out.push("Running binary: (unknown)\n")
+    } else {
+        out.push("Running binary: $exe\n")
+    }
+    out.push("BBB memory binary: $bbb\n")
+    out.push("Vendored BBB source: vendor/blood-brain-barrier\n")
+    out.push("Blood language: 0.0.19 (native language, linear types, algebraic effects)\n")
+    out.push("Self-improvement commands:\n")
+    out.push("  blood guide | blood guide std | blood guide list\n")
+    out.push("  cd <repo>/blood && blood check app/\n")
+    out.push("  cd <repo>/blood && blood test app/radsim_tests.blood\n")
+    out.push("  cd <repo> && ./build.sh\n")
+    out
+}
+
+/// Run a self-hosting operation in Blood: check, test, build, or status.
+pub fn run_blood_self(action: str, cwd: str) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let act = action.trim()
+    if act.is_empty() || act == "status" {
+        return ToolResult { ok: true, output: self_status_text(cwd) }
+    }
+    if act != "check" && act != "test" && act != "build" {
+        return ToolResult { ok: false, output: "blood_self: unknown action '$act' (use status, check, test, or build)" }
+    }
+    let src = self_source_dir(cwd)
+    if src.is_empty() {
+        return ToolResult {
+            ok: false,
+            output: "blood_self: cannot locate RadSim Blood source checkout; set RADSIM_SOURCE_DIR to the repo root",
+        }
+    }
+    let shell_prefix = "export PATH=\"$$HOME/.blood/bin:$$PATH\"; if [ -x \"$$HOME/.blood/bin/blood-cc-lld\" ]; then export BLOOD_CC=\"$$HOME/.blood/bin/blood-cc-lld\"; fi; "
+    if act == "check" {
+        let res = run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}exec blood check app/"], std.path.join(src, "blood"), 180)
+        return res
+    }
+    if act == "test" {
+        let res = run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}exec blood test app/radsim_tests.blood"], std.path.join(src, "blood"), 300)
+        return res
+    }
+    if act == "build" {
+        let res = run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}exec ./build.sh"], src, 360)
+        if res.ok {
+            return ToolResult { ok: true, output: "${res.output}\nNew binary written; restart RadSim Blood to run the rebuilt version." }
+        }
+        return res
+    }
+    ToolResult { ok: false, output: "blood_self: internal error" }
+}

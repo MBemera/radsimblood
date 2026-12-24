@@ -40,16 +40,16 @@ cd radsim-blood
 ./build.sh
 mkdir -p ~/.local/bin
 install -m 755 blood/bin/radsim-blood ~/.local/bin/radsim-blood
+install -m 755 blood/bin/bbb ~/.local/bin/bbb
 ```
 
-Check it installed:
-
-```sh
-radsim-blood --version
-radsim-blood --help
-```
+`./build.sh` also builds the vendored Blood Brain Barrier memory engine (`blood/bin/bbb`) from `vendor/blood-brain-barrier`.
 
 If `radsim-blood` isn't found, add `~/.local/bin` to your `PATH`: `export PATH="$HOME/.local/bin:$PATH"`.
+
+## Self-hosting
+
+radsim-blood is written in Blood and knows it. From any directory its `blood_self` tool can report your source checkout, run `blood check`, run `blood test`, and rebuild with `./build.sh` (the build replaces binaries atomically so a running agent can rebuild itself). When using an installed binary outside the checkout, set `RADSIM_SOURCE_DIR=/path/to/radsim-blood`. The `memory` tool and `/memory` command use Blood Brain Barrier (`bbb`) for persistent local memory under `~/.radsim/blood-brain-barrier`.
 
 ## Run
 
