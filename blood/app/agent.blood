@@ -168,7 +168,7 @@ pub fn run_agent_turn(
         if resp.tool_calls.is_empty() {
             if !resp.text.is_empty() && !resp.streamed {
                 let agent_style = !print_mode && std.sys.Stdio.is_tty(1)
-                if agent_style { write_stdout("\x1b[38;2;254;205;211m") }
+                if agent_style { write_stdout(agent_text_style_seq()) }
                 if agent_style && sess.cfg.agent_font_enabled {
                     write_stdout(to_sanguine_pua(resp.text.clone(), sess.cfg.agent_font_style))
                 } else {
@@ -576,7 +576,7 @@ pub fn render_slash_help_at(topic: str, commands_file: str) -> str needs { std.s
     /modes                     Show active modes and limits
     /settings [key value], /set  Show settings or set a key
     /theme [key], /palette     Show or set theme palette
-    /font [key|agent 1-5|off|install], /glyphs  Font profile, agent Sanguine style, or install font
+    /font [key|agent 1-4|off|install], /glyphs  Font profile, agent Sanguine style, or install font
     /animations [level], /anim Show or set animation level (full|subtle|off)
     /banner                    Replay animated procedural banner
     /setup, /onboarding        Re-run the interactive setup wizard
@@ -1144,7 +1144,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             let current = load_settings_string("theme_font_profile", "unicode")
             write_stdout("  Font profile: \x1b[38;2;225;29;72m$current\x1b[0m\n")
             let agent_current = if sess.cfg.agent_font_enabled { agent_font_style_label(sess.cfg.agent_font_style) } else { "plain mono".clone() }
-            write_stdout("  Agent chat font: \x1b[38;2;225;29;72m$agent_current\x1b[0m  \x1b[2m(/font agent 1-5|off)\x1b[0m\n")
+            write_stdout("  Agent chat font: \x1b[38;2;225;29;72m$agent_current\x1b[0m  \x1b[2m(/font agent 1-4|off)\x1b[0m\n")
             write_stdout("  Available glyph profiles:\n")
             for p in profiles {
                 write_stdout("    ${p.key} — ${p.label}\n")
@@ -1166,12 +1166,12 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             let current_key = if sess.cfg.agent_font_enabled { agent_font_style_key(sess.cfg.agent_font_style) } else { "off".clone() }
             if sub_raw.is_empty() {
                 write_stdout("  Agent chat font: \x1b[38;2;225;29;72m$current_key\x1b[0m\n")
-                write_stdout("  Choose 1-5 for the Sanguine agent typeface (or 'off' for plain system mono):\n")
+                write_stdout("  Choose 1-4 for the Sanguine agent typeface (or 'off' for plain system mono):\n")
                 for i in 0..AGENT_FONT_STYLE_COUNT {
                     write_stdout("    ${i + 1}. ${agent_font_style_label(i)}  \x1b[2m(${agent_font_style_key(i)})\x1b[0m\n")
                 }
                 write_stdout("  Plain option:    \x1b[2m(off — system monospace)\x1b[0m\n")
-                write_stdout("  Usage: /font agent <1-5|off>  ·  install font: /font install\n")
+                write_stdout("  Usage: /font agent <1-4|off>  ·  install font: /font install\n")
                 return true
             }
             let sub = to_ascii_lower(sub_raw.trim())
@@ -1189,13 +1189,13 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
                 sess.cfg.agent_font_style = idx
                 let key_saved = agent_font_style_key(idx)
                 if save_setting("agent_font_style", json_quote(key_saved.clone())) {
-                    write_stdout("  \x1b[32m✓\x1b[0m Agent chat font: \x1b[38;2;225;29;72m${agent_font_style_label(idx)}\x1b[0m (${idx + 1}/5, saved)\n")
+                    write_stdout("  \x1b[32m✓\x1b[0m Agent chat font: \x1b[38;2;225;29;72m${agent_font_style_label(idx)}\x1b[0m (${idx + 1}/4, saved)\n")
                 } else {
                     write_stdout("  Agent chat font: ${agent_font_style_label(idx)} (session only).\n")
                 }
                 return true
             }
-            write_stdout("  Unknown agent font '$sub'. Choose 1-5 (classic, bold, italic, bolditalic, shadow) or off.\n")
+            write_stdout("  Unknown agent font '$sub'. Choose 1-4 (classic, bold, italic, bolditalic) or off.\n")
             return true
         }
         let found_key = ""

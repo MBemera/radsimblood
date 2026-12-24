@@ -734,7 +734,7 @@ priv struct StreamDisplay {
     pub any_output: bool = false
 }
 
-const AGENT_TEXT_STYLE: str = "\x1b[38;2;254;205;211m"
+
 
 priv fn stream_write(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
@@ -779,7 +779,7 @@ priv fn display_text_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdi
         d.reasoning_started = false
     }
     if !d.text_started && d.agent_style {
-        stream_write(AGENT_TEXT_STYLE)
+        stream_write(agent_text_style_seq())
     }
     let shown = if d.agent_font_enabled {
         to_sanguine_pua(text, d.agent_font_style)
