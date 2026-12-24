@@ -190,9 +190,48 @@ pub fn build_tools_json(for_anthropic: bool) -> str {
 pub fn glob_match(pattern: str, text: str) -> bool {
     let plen: u64 = pattern.len()
     let tlen: u64 = text.len()
+    let magic: bool = false
+    let scan: u64 = 0
+    while scan < plen {
+        let sb: u8 = pattern.byte(scan)
+        if sb == '*' || sb == '?' {
+            magic = true
+            break
+        }
+        scan += 1
+    }
+    if !magic {
+        return pattern == text
+    }
+
+    // Common glob form `**/*<literal>` (e.g. `**/*.py`) reduces to a suffix test:
+    // `**/` can absorb any leading path and the final `*` any non-slash prefix.
+    if plen >= 3u64 && pattern.byte(0) == '*' && pattern.byte(1) == '*' && pattern.byte(2) == '/' {
+        let s: u64 = 3u64
+        if s < plen && pattern.byte(s) == '*' {
+            s += 1
+        }
+        let literal_only: bool = true
+        let k: u64 = s
+        while k < plen {
+            let kb: u8 = pattern.byte(k)
+            if kb == '*' || kb == '?' || kb == '/' {
+                literal_only = false
+                break
+            }
+            k += 1
+        }
+        if literal_only {
+            if s >= plen {
+                return true
+            }
+            return text.ends_with(pattern[s..plen].clone())
+        }
+    }
+
     let w: u64 = tlen + 1
-    let dp: Vec<u8> = []
     let total: u64 = (plen + 1) * w
+    let dp: Vec<u8> = Vec.with_capacity(total)
     let z: u64 = 0
     while z < total {
         dp.push(0u8)
@@ -317,6 +356,20 @@ priv fn list_dir_rec(base: str, prefix: str, depth: u64, max_depth: u64, recursi
             list_dir_rec(std.path.join(base, e.name), rel, depth + 1, max_depth, true, mut lines)
         }
     }
+}
+
+priv fn is_literal_regex_pattern(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\\' || b == '^' || b == '$' || b == '.' || b == '|' || b == '?'
+            || b == '*' || b == '+' || b == '(' || b == ')' || b == '['
+            || b == ']' || b == '{' || b == '}' {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 priv fn count_occurrences(haystack: str, needle: str) -> u64 {
@@ -693,6 +746,7 @@ pub fn execute_tool(
         let home = std.sys.Env.var("HOME")
         let search_dir = expand_home(dir, home)
         let effective_pattern = if ignore_case { "(?i)$pattern" } else { pattern.clone() }
+        let literal_pattern = !ignore_case && is_literal_regex_pattern(pattern)
         let re = try {
             regex.Matcher.compile(
                 effective_pattern,
@@ -726,6 +780,13 @@ pub fn execute_tool(
                 std.sys.IoError { .. } => continue,
                 std.Malformed { .. } => continue,
             }
+            if literal_pattern && mode == "files_only" {
+                if text.contains(pattern) {
+                    total_hits += 1
+                    out_lines.push(rel.clone())
+                }
+                continue
+            }
             let lines = text.lines()
             let file_hits: u64 = 0
             for idx in 0..lines.len() {
@@ -733,7 +794,12 @@ pub fn execute_tool(
                     break
                 }
                 let line = lines[idx]
-                if re.is_match_bytes_at_scratch(line, 0, mut re_scratch) {
+                let matched = if literal_pattern {
+                    line.contains(pattern)
+                } else {
+                    re.is_match_bytes_at_scratch(line, 0, mut re_scratch)
+                }
+                if matched {
                     file_hits += 1
                     total_hits += 1
                     if mode == "content" && out_lines.len() < 200 {

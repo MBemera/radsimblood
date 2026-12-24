@@ -306,6 +306,11 @@ test "grep_search supports real regular expressions and reports invalid regex" {
 
         let r_bad = execute_tool("grep_search", "{\"pattern\":\"[unclosed\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
         assert !r_bad.ok && r_bad.output.contains("Invalid regex")
+
+        let r_lit = execute_tool("grep_search", "{\"pattern\":\"AlphaBeta\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_lit.ok && r_lit.output.contains("AlphaBeta")
+        let r_lit_files = execute_tool("grep_search", "{\"pattern\":\"AlphaBeta\",\"output_mode\":\"files_only\",\"directory_path\":${json_quote(root)}}", cfg, mut state)
+        assert r_lit_files.ok && r_lit_files.output.contains("code.blood")
     }
 }
 

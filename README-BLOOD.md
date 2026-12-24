@@ -103,7 +103,8 @@ Built using vendored pure-Blood packages (`motion`, `timeline`, `image`, `diff`)
    - Pure-Blood RGBA8 rasterizer computing the faceted cyan-to-violet origami hood, obsidian visor, glowing cyan eyes with radial bloom, and a brushed-metal diagonal specular sweep.
    - Encoded on the fly with `image.png_encode` and displayed via the **Kitty Graphics Protocol** (`\x1b_Ga=T,f=100,...`) on Ghostty, Kitty, and WezTerm.
    - Automatic **24-bit TrueColor half-block (`▀`/`▄`/`█`)** fallback paired with the 6-row beveled `RADSIM` wordmark on all other terminals.
-2. **Spring & Timeline Boot Animation:**
+2. **Spring & Timeline Boot Animation (opt-in):**
+   - The default interactive startup paints the settled emblem frame instantly; `--banner`, `/banner`, and `--preview-banner` play the full animation.
    - Uses `timeline.frame_to_ns(f, timeline.Fps(30u32))` for drift-free frame timestamps and `motion.sample(motion.POP.enter, ...)` + `motion.ease_at(motion.Ease.glide(), ...)` for reveal, eye pulse, and specular sweep, wrapped in DEC 2026 Synchronized Output (`\x1b[?2026h ... \x1b[?2026l`).
 3. **Graphical Terminal Status & Diffs:**
    - Colored unified diffs on file edits (`write_file`, `replace_in_file`, `multi_edit`) via `pkg/diff` (`diff.format_unified`).
