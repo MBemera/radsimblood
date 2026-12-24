@@ -1825,6 +1825,18 @@ test "custom radsim font renders badges, headers, and compact wordmark" {
     assert to_sanguine_pua("é", 0) == "é"
 }
 
+test "boot bleed drops late frames but never the cover frame" {
+    assert bleed_frame_name(7) == "007.png" && bleed_frame_name(72) == "072.png"
+    assert bleed_next_frame(0, 0) == 1
+    assert bleed_next_frame(330_000_000, 4) == 10
+    assert bleed_next_frame(3_000_000_000, 4) == 43
+    assert bleed_next_frame(1_650_000_000, 43) == 50
+    let first = bleed_frame_seq("/x/000.png", 0, .None, 120, 40)
+    assert first.contains("t=f") && first.contains("c=120,r=40") && first.contains("L3gvMDAwLnBuZw==")
+    assert !first.contains("a=d")
+    assert bleed_frame_seq("/x/001.png", 1, .Some(0), 120, 40).contains("a=d,d=I,i=7300")
+}
+
 // ── Terminal chrome / OSC sequence tests ────────────────────────────────────
 
 test "terminal chrome sequences cover title, progress, cursor, links, clipboard, notify" {

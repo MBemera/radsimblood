@@ -1383,7 +1383,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     }
 
     if cmd == "/banner" {
-        play_boot_banner(true)
+        play_boot()
         return true
     }
 
@@ -1546,7 +1546,7 @@ pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys
     } else {
         // The sanguine boot loader animates on a truecolor TTY and degrades to the
         // settled banner on pipes/non-TTY output. --banner or /banner replays it.
-        play_boot_banner(true)
+        play_boot()
     }
     idle_chrome(sess.cfg.provider.as_str(), sess.cfg.model)
     write_stdout("  Type a prompt, or \x1b[38;2;225;29;72m/help\x1b[0m for commands, \x1b[38;2;225;29;72m/exit\x1b[0m to quit.\n\n")
