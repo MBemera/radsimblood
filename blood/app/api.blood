@@ -675,16 +675,30 @@ pub fn send_chat_request(
         _ => return ApiResponse { error: .Some("Invalid HTTP header (check API key characters)") },
     }
 
+    let timeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 120_000u64,
+        total_ms: 0u64,
+        idle_ms: 120_000u64,
+    }
+    let retry_cfg = http.RetryConfig.backoff(http.BackoffOptions {
+        attempts: 4u64,
+        base_ms: 1_000u64,
+        max_delay_ms: 15_000u64,
+        retry_non_idempotent: true,
+        jitter: true,
+    })
+
     let allow_local = url.starts_with("http://")
     let fetch_cfg = http.ClientFetchConfig {
         allow_http: allow_local,
         allow_private_ips: allow_local,
     }
 
-    let http_resp = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
-        try { http.Client.execute(req_res)? } catch {
+    let http_resp = provide { http.DnsLookup, http.ClientFetch(fetch_cfg), http.Client.Retry(retry_cfg) } {
+        try { http.Client.execute(req_res.with_timeout(timeout))? } catch {
             http.ClientError.Request { kind, .. } => {
-                return ApiResponse { error: .Some("HTTP request failed: ${std.text.show(kind)}") }
+                return ApiResponse { error: .Some("HTTP request failed after retries: ${std.text.show(kind)}") }
             },
             http.ClientError.Response { status, body, .. } => {
                 let err_txt = std.text.from_utf8_lossy(body)
