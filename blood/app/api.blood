@@ -726,6 +726,8 @@ priv fn trim_trailing_slash(u: str) -> str {
 priv struct StreamDisplay {
     pub show_reasoning: bool = true
     pub agent_style: bool = false
+    pub agent_font_enabled: bool = false
+    pub agent_font_style: u64 = 0
     pub reasoning_started: bool = false
     pub text_started: bool = false
     pub spinner_cleared: bool = false
@@ -779,7 +781,12 @@ priv fn display_text_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdi
     if !d.text_started && d.agent_style {
         stream_write(AGENT_TEXT_STYLE)
     }
-    stream_write(text)
+    let shown = if d.agent_font_enabled {
+        to_sanguine_pua(text, d.agent_font_style)
+    } else {
+        text.clone()
+    }
+    stream_write(shown)
     d.text_started = true
     d.any_output = true
 }
@@ -940,7 +947,7 @@ pub fn send_chat_request(
     }
 
     if cfg.stream && display {
-        let disp = StreamDisplay { show_reasoning: cfg.show_reasoning, agent_style: display && std.sys.Stdio.is_tty(1) }
+        let disp = StreamDisplay { show_reasoning: cfg.show_reasoning, agent_style: display && std.sys.Stdio.is_tty(1), agent_font_enabled: display && std.sys.Stdio.is_tty(1) && cfg.agent_font_enabled, agent_font_style: cfg.agent_font_style }
         let stream_res: Result<StreamResult, http.ClientError> =
             provide { http.Client.Retry(retry_cfg) } {
                 try {
