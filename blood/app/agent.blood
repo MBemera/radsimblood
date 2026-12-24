@@ -86,11 +86,6 @@ pub fn run_agent_turn(
     sess.last_tokens_per_sec = 0.0
     if !print_mode {
         start_turn_chrome(sess.cfg.provider.as_str(), sess.cfg.model)
-        if !sess.cfg.quiet {
-            // Custom RadSim display font header: agent voice is visually distinct
-            // from the plain system font the user types in chat.
-            write_stdout("${render_agent_wordmark(sess.cfg.provider.as_str(), sess.cfg.model, truecolor_enabled())}\n")
-        }
     }
 
     // Automatic BBB recall at turn start and before tool calls; pending recalls
@@ -169,11 +164,7 @@ pub fn run_agent_turn(
             if !resp.text.is_empty() && !resp.streamed {
                 let agent_style = !print_mode && std.sys.Stdio.is_tty(1)
                 if agent_style { write_stdout(agent_text_style_seq()) }
-                if agent_style && sess.cfg.agent_font_enabled {
-                    write_stdout(to_sanguine_pua(resp.text.clone(), sess.cfg.agent_font_style))
-                } else {
-                    write_stdout(resp.text)
-                }
+                write_stdout(resp.text)
                 if agent_style { write_stdout("\x1b[0m") }
                 if !resp.text.ends_with("\n") {
                     write_stdout("\n")
@@ -203,11 +194,7 @@ pub fn run_agent_turn(
 
         // Print any intermediate assistant commentary before tool execution
         if !resp.text.is_empty() && !print_mode && !resp.streamed {
-            if std.sys.Stdio.is_tty(1) && sess.cfg.agent_font_enabled {
-                write_stdout("${to_sanguine_pua(resp.text.clone(), sess.cfg.agent_font_style)}\n")
-            } else {
-                write_stdout("${resp.text}\n")
-            }
+            write_stdout("${resp.text}\n")
         }
 
         // Execute each requested tool call and append tool result message
@@ -576,7 +563,7 @@ pub fn render_slash_help_at(topic: str, commands_file: str) -> str needs { std.s
     /modes                     Show active modes and limits
     /settings [key value], /set  Show settings or set a key
     /theme [key], /palette     Show or set theme palette
-    /font [key|agent 1-4|off|install], /glyphs  Font profile, agent Sanguine style, or install font
+    /font [key], /glyphs  Font profile
     /animations [level], /anim Show or set animation level (full|subtle|off)
     /banner                    Replay animated procedural banner
     /setup, /onboarding        Re-run the interactive setup wizard
@@ -1143,8 +1130,6 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         if rest.is_empty() {
             let current = load_settings_string("theme_font_profile", "unicode")
             write_stdout("  Font profile: \x1b[38;2;225;29;72m$current\x1b[0m\n")
-            let agent_current = if sess.cfg.agent_font_enabled { agent_font_style_label(sess.cfg.agent_font_style) } else { "plain mono".clone() }
-            write_stdout("  Agent chat font: \x1b[38;2;225;29;72m$agent_current\x1b[0m  \x1b[2m(/font agent 1-4|off)\x1b[0m\n")
             write_stdout("  Available glyph profiles:\n")
             for p in profiles {
                 write_stdout("    ${p.key} — ${p.label}\n")
@@ -1152,52 +1137,6 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             return true
         }
         let key = to_ascii_lower(rest.trim())
-        if key == "install" {
-            let installed = install_sanguine_font()
-            if !installed.is_empty() {
-                write_stdout("  \x1b[32m✓\x1b[0m Installed Sanguine font: $installed (family: Sanguine)\n")
-            } else {
-                write_stdout("  Could not locate design/fonts/Sanguine.ttf. Run from the radsim-blood checkout or copy it to ~/.local/share/fonts/ and run fc-cache -f.\n")
-            }
-            return true
-        }
-        if key == "agent" || key.starts_with("agent ") {
-            let sub_raw = if rest.trim().len() > 5 { rest.trim()[5..].trim().clone() } else { "" }
-            let current_key = if sess.cfg.agent_font_enabled { agent_font_style_key(sess.cfg.agent_font_style) } else { "off".clone() }
-            if sub_raw.is_empty() {
-                write_stdout("  Agent chat font: \x1b[38;2;225;29;72m$current_key\x1b[0m\n")
-                write_stdout("  Choose 1-4 for the Sanguine agent typeface (or 'off' for plain system mono):\n")
-                for i in 0..AGENT_FONT_STYLE_COUNT {
-                    write_stdout("    ${i + 1}. ${agent_font_style_label(i)}  \x1b[2m(${agent_font_style_key(i)})\x1b[0m\n")
-                }
-                write_stdout("  Plain option:    \x1b[2m(off — system monospace)\x1b[0m\n")
-                write_stdout("  Usage: /font agent <1-4|off>  ·  install font: /font install\n")
-                return true
-            }
-            let sub = to_ascii_lower(sub_raw.trim())
-            if sub == "off" || sub == "plain" || sub == "mono" || sub == "system" || sub == "none" {
-                sess.cfg.agent_font_enabled = false
-                if save_setting("agent_font_style", json_quote("off")) {
-                    write_stdout("  \x1b[32m✓\x1b[0m Agent chat font set to plain system monospace.\n")
-                } else {
-                    write_stdout("  Agent font set to plain (session only; HOME not set).\n")
-                }
-                return true
-            }
-            if parse_agent_font_style(sub.clone()) is .Some(idx) {
-                sess.cfg.agent_font_enabled = true
-                sess.cfg.agent_font_style = idx
-                let key_saved = agent_font_style_key(idx)
-                if save_setting("agent_font_style", json_quote(key_saved.clone())) {
-                    write_stdout("  \x1b[32m✓\x1b[0m Agent chat font: \x1b[38;2;225;29;72m${agent_font_style_label(idx)}\x1b[0m (${idx + 1}/4, saved)\n")
-                } else {
-                    write_stdout("  Agent chat font: ${agent_font_style_label(idx)} (session only).\n")
-                }
-                return true
-            }
-            write_stdout("  Unknown agent font '$sub'. Choose 1-4 (classic, bold, italic, bolditalic) or off.\n")
-            return true
-        }
         let found_key = ""
         for p in profiles {
             if p.key == key {
@@ -1205,7 +1144,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             }
         }
         if found_key.is_empty() {
-            write_stdout("  Unknown font profile '$key'. Choices: nerd, unicode, ascii, or install.\n")
+            write_stdout("  Unknown font profile '$key'. Choices: nerd, unicode, ascii.\n")
             return true
         }
         if save_setting("theme_font_profile", json_quote(found_key.clone())) {
