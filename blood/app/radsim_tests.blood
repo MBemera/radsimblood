@@ -1815,12 +1815,15 @@ test "custom radsim font renders badges, headers, and compact wordmark" {
     assert badge_plain.contains("RADSIM") || badge_plain.contains("█")
     assert !badge_plain.contains("\x1b[")
 
+    assert font_family_name() == "Sanguine"
     let wordmark = render_agent_wordmark("openrouter", "z-ai/glm-5.3-flash", true)
-    assert wordmark.lines().len() == 5
+    assert wordmark.lines().len() == 6
+    assert wordmark.contains("SANGUINE")
     assert wordmark.contains("openrouter/z-ai/glm-5.3-flash") && wordmark.contains("sanguine agent")
-    assert wordmark.contains("█") && wordmark.contains("\x1b[38;2;")
+    assert wordmark.contains("█") && wordmark.contains("━") && wordmark.contains("\x1b[38;2;")
     let wordmark_plain = render_agent_wordmark("runpod", "Qwen/Qwen3-Coder", false)
-    assert wordmark_plain.lines().len() == 5 && !wordmark_plain.contains("\x1b[")
+    assert wordmark_plain.lines().len() == 6 && !wordmark_plain.contains("\x1b[")
+    assert wordmark_plain.contains("SANGUINE") && wordmark_plain.contains("runpod/Qwen/Qwen3-Coder")
     let hdr = render_agent_header("openrouter", "z-ai/glm-5.3-flash", true)
     assert hdr.lines().len() == 2
     assert hdr.contains("openrouter/z-ai/glm-5.3-flash")

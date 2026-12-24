@@ -1,4 +1,4 @@
-RADSIM BLOOD — custom display typeface (5x8 master, 95 glyphs, printable ASCII)
+SANGUINE — custom RadSim agent display typeface (5x8 master, 95 glyphs, printable ASCII)
 Sanguine Blood Wraith palette: crimson #e11d48 · ember #ff5a3c · plasma #fff1f2
 
 ══ BLOCK WORDMARK (8 rows) ═══════════════════════════════════════════════════
@@ -94,4 +94,4 @@ punctuation [\]^_`{|}~ :
 .###. ....# .###. ..... ..... ..... ...## ..#.. ##... .....
 ..... ..... ..... ..... ##### ..... ..... ..... ..... .....
 
-RadsimBlood.ttf · RadsimBlood.woff2 · RadsimBlood.bdf · RadsimBlood.psf
+Sanguine.ttf · Sanguine.woff2 · Sanguine.bdf · Sanguine.psf

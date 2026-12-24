@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Radsim Blood — custom display typeface generator.
+"""Sanguine — custom RadSim agent display typeface generator.
 
-Builds every Radsim Blood artifact from one hand-drawn 5x8 pixel master:
+Builds every Sanguine artifact from one hand-drawn 5x8 pixel master:
 
-  RadsimBlood.ttf    TrueType font (pure-Python writer, no third-party deps)
-  RadsimBlood.woff2  web font (produced with woff2_compress when available)
-  RadsimBlood.bdf    BDF bitmap font (X11 / emacs / bitmap consumers)
-  RadsimBlood.psf    PSF2 console font (Linux VT / kbd)
+  Sanguine.ttf    TrueType font (pure-Python writer, no third-party deps)
+  Sanguine.woff2  web font (produced with woff2_compress when available)
+  Sanguine.bdf    BDF bitmap font (X11 / emacs / bitmap consumers)
+  Sanguine.psf    PSF2 console font (Linux VT / kbd)
   preview.txt        ASCII specimen + native Blood braille/block renders
   preview.png        Font specimen rendered from the real TTF (needs Pillow)
 
@@ -49,10 +49,10 @@ DESCENT = PX_H        # 125 (row 7 hangs below the baseline)
 LINE_GAP = 50
 X_HEIGHT = 5 * PX_H   # 625
 
-FAMILY = "Radsim Blood"
+FAMILY = "Sanguine"
 SUBFAMILY = "Regular"
-FULL_NAME = "Radsim Blood Regular"
-PS_NAME = "RadsimBlood-Regular"
+FULL_NAME = "Sanguine Regular"
+PS_NAME = "Sanguine-Regular"
 VERSION_STR = "Version 1.000"
 VENDOR = "RDSM"
 COPYRIGHT = "Copyright (c) 2026 RadSim Blood project. Sanguine display typeface."
@@ -1339,8 +1339,8 @@ def build_bdf(table: dict[int, list[str]]) -> str:
     lines: list[str] = []
     lines += [
         "STARTFONT 2.1",
-        "COMMENT Radsim Blood - Sanguine display typeface (5x8 master, 5x7 caps)",
-        "FONT -RadsimBlood-Regular-Medium-R-Normal--8-80-75-75-C-60-ISO10646-1",
+        "COMMENT Sanguine - Sanguine display typeface (5x8 master, 5x7 caps)",
+        "FONT -Sanguine-Regular-Medium-R-Normal--8-80-75-75-C-60-ISO10646-1",
         "SIZE 8 75 75",
         "FONTBOUNDINGBOX 5 8 0 -1",
         "STARTPROPERTIES 6",
@@ -1348,7 +1348,7 @@ def build_bdf(table: dict[int, list[str]]) -> str:
         "FONT_DESCENT 1",
         "DEFAULT_CHAR 32",
         "COPYRIGHT \"Copyright (c) 2026 RadSim Blood project\"",
-        "FAMILY_NAME \"Radsim Blood\"",
+        "FAMILY_NAME \"Sanguine\"",
         "WEIGHT_NAME \"Medium\"",
         "ENDPROPERTIES",
         f"CHARS {LAST_CODE - FIRST_CODE + 1}",
@@ -1443,7 +1443,7 @@ def build_preview_text(table: dict[int, list[str]]) -> str:
     punct1 = "!\"#$%&'()*+,-./:;<=>?@"
     punct2 = "[\\]^_`{|}~"
     out: list[str] = []
-    out.append("RADSIM BLOOD — custom display typeface (5x8 master, 95 glyphs, printable ASCII)")
+    out.append("SANGUINE — custom RadSim agent display typeface (5x8 master, 95 glyphs, printable ASCII)")
     out.append("Sanguine Blood Wraith palette: crimson #e11d48 · ember #ff5a3c · plasma #fff1f2")
     out.append("")
     out.append("══ BLOCK WORDMARK (8 rows) ═══════════════════════════════════════════════════")
@@ -1477,7 +1477,7 @@ def build_preview_text(table: dict[int, list[str]]) -> str:
     out.append("punctuation [\\]^_`{|}~ :")
     out += spaced(punct2)
     out.append("")
-    out.append("RadsimBlood.ttf · RadsimBlood.woff2 · RadsimBlood.bdf · RadsimBlood.psf")
+    out.append("Sanguine.ttf · Sanguine.woff2 · Sanguine.bdf · Sanguine.psf")
     return "\n".join(out) + "\n"
 
 
@@ -1533,12 +1533,12 @@ def render_preview_png(ttf_path: Path, png_path: Path) -> bool:
 
     # Top rail
     draw.rectangle([(70, 44), (W - 70, 45)], fill=MUTED)
-    draw.text((70, 60), "SANGUINE DISPLAY TYPEFACE  //  5x8 GRID  //  95 GLYPHS  //  MONOSPACE", font=f_mono, fill=ROSE)
+    draw.text((70, 60), "SANGUINE DISPLAY TYPEFACE  //  CUSTOM RADSIM AGENT FACE  //  5x8 GRID  //  95 GLYPHS", font=f_mono, fill=ROSE)
     draw.text((W - 70, 60), "v1.000", font=f_mono, fill=CRIMSON, anchor="ra")
 
     # Hero wordmark rendered from the actual TTF
-    gradient_text((66, 104), "RADSIM BLOOD", f_hero, CRIMSON, EMBER)
-    draw.text((74, 286), "Radsim Blood Regular  ·  display / branding / headers  ·  UPM 1000  ·  advance 720", font=f_mono, fill=ROSE)
+    gradient_text((66, 104), "SANGUINE", f_hero, CRIMSON, EMBER)
+    draw.text((74, 286), "Sanguine Regular  ·  custom RadSim agent display typeface  ·  UPM 1000  ·  advance 720", font=f_mono, fill=ROSE)
 
     # Divider with hanging drips
     y = 338
@@ -1583,7 +1583,7 @@ def render_preview_png(ttf_path: Path, png_path: Path) -> bool:
         draw.text((x + 58, 884), name, font=f_mono, fill=PLASMA)
         draw.text((x + 58, 908), hexv, font=f_mono_sm, fill=ROSE)
         x += 240
-    draw.text((W - 70, 884), "RadsimBlood.ttf · .woff2 · .bdf", font=f_mono, fill=ROSE, anchor="ra")
+    draw.text((W - 70, 884), "Sanguine.ttf · .woff2 · .bdf", font=f_mono, fill=ROSE, anchor="ra")
     draw.text((W - 70, 910), "built by design/fonts/build_font.py", font=f_mono_sm, fill=MUTED, anchor="ra")
 
     img.save(png_path, "PNG", optimize=True)
@@ -1607,7 +1607,7 @@ def emit_blood_glyphs(table: dict[int, list[str]]) -> str:
 # ── Main ─────────────────────────────────────────────────────────────────
 def main(argv: list[str] | None = None) -> int:
     default_out = Path(__file__).resolve().parent
-    ap = argparse.ArgumentParser(description="Build the Radsim Blood display typeface")
+    ap = argparse.ArgumentParser(description="Build the Sanguine display typeface")
     ap.add_argument("--out", type=Path, default=default_out, help="output directory (default: script directory)")
     ap.add_argument("--print-blood-glyphs", action="store_true", help="print the Blood [str; 95] table and exit")
     ap.add_argument("--no-png", action="store_true", help="skip preview.png regeneration")
@@ -1625,15 +1625,15 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     ttf, info = build_ttf(table)
-    ttf_path = out / "RadsimBlood.ttf"
+    ttf_path = out / "Sanguine.ttf"
     ttf_path.write_bytes(ttf)
     print(f"[ttf] {ttf_path} ({info['bytes']} bytes, {info['numGlyphs']} glyphs, maxPoints={info['maxPoints']}, bbox={info['bbox']})")
 
-    bdf_path = out / "RadsimBlood.bdf"
+    bdf_path = out / "Sanguine.bdf"
     bdf_path.write_text(build_bdf(table), encoding="utf-8")
     print(f"[bdf] {bdf_path} ({bdf_path.stat().st_size} bytes)")
 
-    psf_path = out / "RadsimBlood.psf"
+    psf_path = out / "Sanguine.psf"
     psf_path.write_bytes(build_psf(table))
     print(f"[psf] {psf_path} ({psf_path.stat().st_size} bytes)")
 
@@ -1645,7 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
         woff2 = shutil.which("woff2_compress")
         if woff2:
             res = subprocess.run([woff2, str(ttf_path)], cwd=str(out), capture_output=True, text=True)
-            produced = out / "RadsimBlood.woff2"
+            produced = out / "Sanguine.woff2"
             if res.returncode == 0 and produced.exists():
                 print(f"[woff2] {produced} ({produced.stat().st_size} bytes)")
             else:
