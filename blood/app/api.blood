@@ -640,9 +640,9 @@ pub fn send_chat_request(
     cfg: Config,
     system_prompt: str,
     messages: [ChatMessage],
+    tools_json: str,
 ) -> ApiResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let is_anthropic = cfg.provider == .Claude
-    let tools_json = build_tools_json(is_anthropic)
     let base = trim_trailing_slash(cfg.base_url)
     let url = if is_anthropic { "$base/messages" } else { "$base/chat/completions" }
     let body_json = if is_anthropic {

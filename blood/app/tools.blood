@@ -186,52 +186,75 @@ pub fn build_tools_json(for_anthropic: bool) -> str {
     out
 }
 
-/// Glob pattern matcher supporting `*`, `?`, and `**`.
+/// Glob pattern matcher supporting `*`, `?`, and `**`/`**/` without recursive backtracking.
 pub fn glob_match(pattern: str, text: str) -> bool {
-    glob_match_bytes(pattern, 0, text, 0)
-}
+    let plen: u64 = pattern.len()
+    let tlen: u64 = text.len()
+    let w: u64 = tlen + 1
+    let dp: Vec<u8> = []
+    let total: u64 = (plen + 1) * w
+    let z: u64 = 0
+    while z < total {
+        dp.push(0u8)
+        z += 1
+    }
+    dp[plen * w + tlen] = 1u8
 
-priv fn glob_match_bytes(pat: str, pi: u64, txt: str, ti: u64) -> bool {
-    let p = pi
-    let t = ti
-    while p < pat.len() {
-        let pb = pat.byte(p)
+    // Dynamic programming over (pattern suffix, text suffix), bottom-up. A single
+    // `*` consumes only non-slash bytes; `**` consumes any bytes and `**/` keeps
+    // the original optional-slash behavior. This avoids exponential recursion on
+    // patterns like `**/**/**/...`.
+    let i: u64 = plen
+    while i > 0 {
+        i -= 1
+        let pb: u8 = pattern.byte(i)
+        let row: u64 = i * w
+        let next_row: u64 = (i + 1) * w
         if pb == '*' {
-            // Check for **
-            if p + 1 < pat.len() && pat.byte(p + 1) == '*' {
-                let np = p + 2
-                if np < pat.len() && pat.byte(np) == '/' {
-                    np += 1
+            if i + 1 < plen && pattern.byte(i + 1) == '*' {
+                let np: u64 = if i + 2 < plen && pattern.byte(i + 2) == '/' { i + 3 } else { i + 2 }
+                let np_row: u64 = np * w
+                let j: u64 = tlen + 1
+                while j > 0 {
+                    j -= 1
+                    let v: u8 = dp[np_row + j]
+                    if v == 0 && j < tlen && dp[row + j + 1] != 0 {
+                        dp[row + j] = 1u8
+                    } else {
+                        dp[row + j] = v
+                    }
                 }
-                // Match zero or more characters including '/'
-                let k = t
-                while k <= txt.len() {
-                    if glob_match_bytes(pat, np, txt, k) { return true }
-                    k += 1
-                }
-                return false
             } else {
-                // Single * matches anything except '/'
-                let np = p + 1
-                let k = t
-                while k <= txt.len() {
-                    if glob_match_bytes(pat, np, txt, k) { return true }
-                    if k < txt.len() && txt.byte(k) == '/' { break }
-                    k += 1
+                let j: u64 = tlen + 1
+                while j > 0 {
+                    j -= 1
+                    let v: u8 = dp[next_row + j]
+                    if v == 0 && j < tlen && text.byte(j) != '/' && dp[row + j + 1] != 0 {
+                        dp[row + j] = 1u8
+                    } else {
+                        dp[row + j] = v
+                    }
                 }
-                return false
             }
         } else if pb == '?' {
-            if t >= txt.len() || txt.byte(t) == '/' { return false }
-            p += 1
-            t += 1
+            let j: u64 = 0
+            while j < tlen {
+                if text.byte(j) != '/' && dp[next_row + j + 1] != 0 {
+                    dp[row + j] = 1u8
+                }
+                j += 1
+            }
         } else {
-            if t >= txt.len() || txt.byte(t) != pb { return false }
-            p += 1
-            t += 1
+            let j: u64 = 0
+            while j < tlen {
+                if text.byte(j) == pb && dp[next_row + j + 1] != 0 {
+                    dp[row + j] = 1u8
+                }
+                j += 1
+            }
         }
     }
-    t == txt.len()
+    dp[0] != 0
 }
 
 priv fn should_skip_dir(name: str) -> bool {
@@ -242,7 +265,21 @@ priv fn should_skip_dir(name: str) -> bool {
         || is_secret_dir_name(name)
 }
 
-priv fn walk_files_rec(base: str, rel_prefix: str, depth: u64, max_depth: u64, home_dir: Option<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+priv fn walk_files_safe(search_dir: str, max_depth: u64, home_dir: Option<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    // Canonicalize the root once instead of resolving every visited file. A secret
+    // directory in the root prefix (or via symlink) hides the whole walk just as the
+    // former per-file check did.
+    if path_has_secret_dir(search_dir) {
+        return
+    }
+    let canonical = canonicalize_path(search_dir, home_dir)
+    if !canonical.is_empty() && path_has_secret_dir(canonical) {
+        return
+    }
+    walk_files_rec(search_dir, "", 0, max_depth, mut out)
+}
+
+priv fn walk_files_rec(base: str, rel_prefix: str, depth: u64, max_depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
     if depth > max_depth { return }
     let entries = try { std.sys.Fs.list(base)? } catch {
         std.sys.IoError { .. } => return,
@@ -252,12 +289,11 @@ priv fn walk_files_rec(base: str, rel_prefix: str, depth: u64, max_depth: u64, h
             if should_skip_dir(e.name) { continue }
             let next_rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
             let next_abs = std.path.join(base, e.name)
-            walk_files_rec(next_abs, next_rel, depth + 1, max_depth, home_dir, mut out)
+            walk_files_rec(next_abs, next_rel, depth + 1, max_depth, mut out)
         } else if e.kind is .File {
-            let full = std.path.join(base, e.name)
-            let (_canon, sec) = check_secret_read_canonical(full, home_dir)
-            if !sec.allowed { continue }
             let rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
+            let sec = check_secret_read_path(rel, "")
+            if !sec.allowed { continue }
             out.push(move rel)
         }
     }
@@ -485,9 +521,14 @@ pub fn execute_tool(
             return ToolResult { ok: false, output: "User declined write_file $path" }
         }
         let target = expand_home(path, home)
-        let prev = try { std.sys.Fs.read_text(target)? } catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => "",
+        // Print mode never renders diff previews; avoid reading the old file just to discard them.
+        let prev = if cfg.print_mode {
+            ""
+        } else {
+            try { std.sys.Fs.read_text(target)? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
         }
         let parent_dir = try { std.path.parent(target)? } catch { NotFound { .. } => "" }
         if !parent_dir.is_empty() && parent_dir != "." {
@@ -496,7 +537,7 @@ pub fn execute_tool(
         try { std.sys.write_text(target, content)? } catch {
             std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write file: $path" },
         }
-        let diff_str = format_colored_diff(path, prev, content)
+        let diff_str = if cfg.print_mode { "" } else { format_colored_diff(path, prev, content) }
         return ToolResult { ok: true, output: "Wrote ${content.len()} bytes to $path", diff_preview: diff_str }
     }
 
@@ -535,7 +576,7 @@ pub fn execute_tool(
         try { std.sys.write_text(target, updated)? } catch {
             std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write file: $path" },
         }
-        let diff_str = format_colored_diff(path, text, updated)
+        let diff_str = if cfg.print_mode { "" } else { format_colored_diff(path, text, updated) }
         return ToolResult { ok: true, output: "Replaced $hits occurrence(s) in $path", diff_preview: diff_str }
     }
 
@@ -582,7 +623,7 @@ pub fn execute_tool(
         try { std.sys.write_text(target, working)? } catch {
             std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write file: $path" },
         }
-        let diff_str = format_colored_diff(path, orig, working)
+        let diff_str = if cfg.print_mode { "" } else { format_colored_diff(path, orig, working) }
         return ToolResult { ok: true, output: "Applied $applied atomic edit(s) to $path", diff_preview: diff_str }
     }
 
@@ -625,7 +666,7 @@ pub fn execute_tool(
         let home = std.sys.Env.var("HOME")
         let search_dir = expand_home(dir, home)
         let all: Vec<str> = []
-        walk_files_rec(search_dir, "", 0, 12, home, mut all)
+        walk_files_safe(search_dir, 12, home, mut all)
         let matched: Vec<str> = []
         for rel in all {
             if glob_match(pattern, rel) {
@@ -662,12 +703,15 @@ pub fn execute_tool(
         }
         let re_scratch = re.scratch()
         let files: Vec<str> = []
-        walk_files_rec(search_dir, "", 0, 10, home, mut files)
+        walk_files_safe(search_dir, 10, home, mut files)
         files.sort()
         let out_lines: Vec<str> = []
         let total_hits: u64 = 0
 
         for rel in files {
+            if mode == "content" && out_lines.len() >= 200 {
+                break
+            }
             if !file_pat.is_empty() {
                 let leaf = try {
                     let slash = rel.find("/")?
@@ -685,6 +729,9 @@ pub fn execute_tool(
             let lines = text.lines()
             let file_hits: u64 = 0
             for idx in 0..lines.len() {
+                if mode == "content" && out_lines.len() >= 200 {
+                    break
+                }
                 let line = lines[idx]
                 if re.is_match_bytes_at_scratch(line, 0, mut re_scratch) {
                     file_hits += 1
@@ -721,7 +768,7 @@ pub fn execute_tool(
         let home = std.sys.Env.var("HOME")
         let search_dir = expand_home(dir, home)
         let files: Vec<str> = []
-        walk_files_rec(search_dir, "", 0, 10, home, mut files)
+        walk_files_safe(search_dir, 10, home, mut files)
         files.sort()
         let hits: Vec<str> = []
         for rel in files {

@@ -49,8 +49,7 @@ pub fn main() -> u8 {
         }
 
         if cli.preview_banner {
-            let cfg = resolve_config(cli)
-            play_boot_banner(true, cfg)
+            play_boot_banner(true)
             return 0
         }
 
@@ -107,12 +106,14 @@ pub fn main() -> u8 {
             return 1
         }
 
+        let tools_json = build_tools_json(cfg.provider == .Claude)
         let sess = AgentSession {
             cfg: cfg,
             cwd: cwd,
             session_id: sid,
             system_prompt: sys_prompt,
             messages: move initial_msgs,
+            tools_json: tools_json,
         }
 
         // Single-shot mode (--print or positional prompt)
