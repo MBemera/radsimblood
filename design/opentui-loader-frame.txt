@@ -1,0 +1,35 @@
+    ▄██▄  R A D S I M   B L O O D                   sanguine agent  ·  bbb memory  ·  runpod gpu    
+                                                                                                    
+    █      █                 ▄            ▄█   ▄                                                    
+    ▀      ▀                 ▀             ▀    ▀                                                   
+  ╭────────────────────────────────╮                                                                
+  │         ▄▄▄▄▄▄▄▄▄              │   ██████╗  █████╗ ██████╗ ███████╗██╗███╗   ███╗               
+  │       ▄█████████▄              │   ██╔══██╗██╔══██╗██╔══██╗██╔════╝██║████╗ ████║               
+  │      █████████████             │   ██████╔╝███████║██║  ██║███████╗██║██╔████╔██║               
+  │     ███████████████            │   ██╔══██╗██╔══██║██║  ██║╚════██║██║██║╚██╔╝██║               
+  │    ███▄▄████████▄▄███          │   ██║  ██║██║  ██║██████╔╝███████║██║██║ ╚═╝ ██║               
+  │    ███  ◉▀▀  ▀▀◉  ███          │   ╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ╚══════╝╚═╝╚═╝     ╚═╝               
+  │    ███▄  ▀    ▀  ▄███          │    B L O O D   ·   s a n g u i n e   c o d i n g   a g e n t   
+  │     █████╲  ╱██████            │                                                                
+  │      █████████████             │     blood transfusion in progress                              
+  │       ▀█████████▀              │     ████████████████████░░░░░░░░░░░░░░░  62%                   
+  │        █▄  █  ▄█               │     ▁▂▃▄▅▆▇█▇▆▅▄▃▂▁  reasoning on · skills learning · memory   
+  │        █   █   █               │   bbb · gpu ready                                              
+  │        ▀   █   ▀               │                                                                
+  │            ▀                   │     ● bbb recalled 4 memories before tool calls                
+  │   SANGUINE WRAITH  //  BBB     │     ● learned procedure: fix build error → 41% faster          
+  │ LINKED                         │     ● runpod vllm endpoint wired: https://pod-8000.proxy.      
+  │                                │   runpod.net/v1                                                
+  │                                │     ● custom command ready: /standup ({{args}})                
+  │                                │                                                                
+  │                                │                                                                
+  │                                │                                                                
+  │                                │                                                                
+  ╰────────────────────────────────╯                                                                
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────╮  
+  │  ❯ radsim                                                                                    │  
+  │    /skills  /reasoning off  /runpod deploy Qwen3-Coder  /cmd create triage  /help            │  
+  │    type a prompt, or /help for commands, /exit to quit                                       │  
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯  
+    blood remembers. blood learns.                                                  v1.8.0-blood    
+

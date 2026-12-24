@@ -104,27 +104,35 @@ Build: `./build.sh` = `blood build --release --opt z --lto thin` followed by `st
 
 ## Graphical Features (Blood Native)
 
-Built using vendored pure-Blood packages (`motion`, `timeline`, `image`, `diff`) with zero external image libraries:
+Built using vendored pure-Blood packages (`motion`, `timeline`, `image`, `diff`) with zero external image libraries. The look is a **Sanguine Blood** redesign: arterial crimson, ember accents, plasma highlights, and a hooded blood-drop wraith mascot with a graphical blood-bleed loader.
 
-1. **Procedural Cloaked Prism Emblem (`blood/app/graphics.blood`):**
-   - Pure-Blood RGBA8 rasterizer computing the faceted cyan-to-violet origami hood, obsidian visor, glowing cyan eyes with radial bloom, and a brushed-metal diagonal specular sweep.
-   - Encoded on the fly with `image.png_encode` and displayed via the **Kitty Graphics Protocol** (`\x1b_Ga=T,f=100,...`) on Ghostty, Kitty, and WezTerm.
-   - Automatic **24-bit TrueColor half-block (`▀`/`▄`/`█`)** fallback paired with the 6-row beveled `RADSIM` wordmark on all other terminals.
-2. **Spring & Timeline Boot Animation (opt-in):**
-   - The default interactive startup paints the settled emblem frame instantly; `--banner`, `/banner`, and `--preview-banner` play the full animation.
-   - Uses `timeline.frame_to_ns(f, timeline.Fps(30u32))` for drift-free frame timestamps and `motion.sample(motion.POP.enter, ...)` + `motion.ease_at(motion.Ease.glide(), ...)` for reveal, eye pulse, and specular sweep, wrapped in DEC 2026 Synchronized Output (`\x1b[?2026h ... \x1b[?2026l`).
-3. **Graphical Terminal Status & Diffs:**
+1. **Procedural Sanguine Blood Wraith (`blood/app/graphics.blood`):**
+   - Pure-Blood RGBA8 rasterizer for a pointed blood-drop hooded wraith with obsidian visor, glowing arterial red eyes, bleeding eye-trail streaks, fangs, a glowing blood-drop chest sigil, hem drips, clotted-to-arterial faceting, and a diagonal plasma sheen sweep. Palette: `#e11d48` primary, `#ff5a3c` ember accent, `#782036` clotted muted, `#fff1f2` plasma white.
+   - Encoded on the fly with `image.png_encode` and displayed via the **Kitty Graphics Protocol** (`\x1b_Ga=T,f=100,...`) on Ghostty, Kitty, and WezTerm using the regenerated embedded blood wrapper PNG.
+   - Automatic **24-bit TrueColor half-block (`▀`/`▄`/`█`)** fallback paired with the 6-row beveled `RADSIM` wordmark, a crimson `◉` hairline divider, and an animated graphical-bleed drip row beneath it.
+   - Crisp vector SVG (`--render-logo x.svg`) with blood-drop gradients, glowing eyes, bleed trails, fangs, sigil, and drip paths.
+2. **Sanguine Boot Loader (default interactive startup):**
+   - Running `radsim` / `radsim-blood` on a truecolor TTY now plays the redesigned blood loader by default: radial crimson ignition, blood-streaked shutter reveal of the RADSIM wordmark, plasma sheen sweep, and blood drips growing beneath the hairline. `--banner` or `/banner` replays it; piped/non-TTY output still degrades to the plain settled banner instantly; `--quiet` uses the compact `◉ RADSIM` header.
+   - Uses `timeline.frame_to_ns(f, timeline.Fps(30u32))` for drift-free frame timestamps and `motion.sample(motion.POP.enter, ...)` + `motion.ease_at(motion.Ease.glide(), ...)` for reveal, eye pulse, and sheen sweep, wrapped in DEC 2026 Synchronized Output (`\x1b[?2026h ... \x1b[?2026l`).
+   - Blood-pump spinner cycle, crimson-to-ember gradient progress bars, crimson sparklines, blood-themed task panel and prompt (`❯ radsim>`), and ember generation-speed readout.
+3. **Design Pipeline Artifacts (`design/`):**
+   - `baku-blood-wraith.png` + `baku-blood-wraith-scene.js`: the 3D blood-drop wraith rendered in headless Blender 5.3 via **Anomaly Baku** (Psychoscript scene, EEVEE).
+   - `rune-loader-preview.png` + `rune-loader-preview.rs`: loader/mascot layout mockup rendered headlessly with **Anomaly Rune**.
+   - `opentui-loader-frame.txt` + `opentui-loader-prototype.mjs`: **OpenTUI** terminal loader prototype (test-renderer snapshot).
+   - `blood-logo.png`: the embedded 256×256 Blood Wraith emblem.
+4. **Graphical Terminal Status & Diffs:**
    - Colored unified diffs on file edits (`write_file`, `replace_in_file`, `multi_edit`) via `pkg/diff` (`diff.format_unified`).
-   - TrueColor gradient progress bars, Unicode sparklines (`▁▂▃▄▅▆▇█`), token-usage meters (`/usage`, `/cost`), motion-eased spinners, and a box-drawn live task panel (`/tasks` and on `todo_write`).
-4. **Logo & Deterministic Scene Export (`--render-logo`, `--export-scene`):**
-   - `--render-logo <path.png|path.svg>` renders a 256×256 RGBA8 PNG or 512×512 vector SVG.
-   - `--export-scene <dir>` renders 30 deterministic 256×256 PNG frames (`frames/frame_0000.png`..`frame_0029.png`), `emblem.svg`, a deterministic `scene_plan.json` (zones, beats, per-frame camera `pos`/`target`/`focal_mm`/`fstop`/`vol_density`/`specular_phase`/`eye_glow` ready for downstream Blender/Baku/Bloodshot rendering), and encodes `radsim_emblem.mp4` when `/usr/bin/ffmpeg` is installed.
+   - TrueColor gradient progress bars, Unicode sparklines (`▁▂▃▄▅▆▇█`), token-usage meters (`/usage`, `/cost`), motion-eased blood-pump spinners, and a box-drawn live task panel (`/tasks` and on `todo_write`).
+5. **Logo & Deterministic Scene Export (`--render-logo`, `--export-scene`):**
+   - `--render-logo <path.png|path.svg>` renders a 256×256 RGBA8 PNG or 512×512 vector SVG of the Blood Wraith.
+   - `--export-scene <dir>` renders 30 deterministic 256×256 PNG frames (`frames/frame_0000.png`..`frame_0029.png`), `emblem.svg`, a deterministic `scene_plan.json` (sanguine wraith zone, blood-bleed reveal and plasma sweep beats, per-frame camera `pos`/`target`/`focal_mm`/`fstop`/`vol_density`/`specular_phase`/`eye_glow` ready for downstream Blender/Baku/Bloodshot rendering), and encodes `radsim_emblem.mp4` when `/usr/bin/ffmpeg` is installed.
 
 ## Project Layout
 
 ```text
 build.sh                        # Release build -> blood/bin/radsim-blood + blood/bin/bbb (atomic replace)
 README-BLOOD.md                 # This document
+design/                         # Blood redesign artifacts (Baku/Blender render, Rune mockup, OpenTUI prototype, logo)
 blood/
   workspace.blood               # Blood workspace manifest
   app/
@@ -141,7 +149,8 @@ blood/
     memory_auto.blood           # Automatic BBB recall at turn start and immediately before tool calls (RADSIM_AUTO_MEMORY=off disables)
     selfdev.blood               # Self-hosting source discovery, status, Blood check/test/build
     api.blood                   # OpenAI/OpenRouter/RunPod & Anthropic HTTP + SSE parsers
-    graphics.blood              # Procedural emblem, Kitty/TrueColor banner, widgets, scene export
+    graphics.blood              # Procedural Blood Wraith emblem, bleed loader/banner, widgets, scene export
+    emblem_png.blood            # Embedded 256x256 Blood Wraith PNG (base64) for Kitty Graphics overlay
     session.blood               # Session JSON save/load (--continue, --session)
     agent.blood                 # Multi-turn agent loop & interactive REPL
     radsim_tests.blood          # Blood unit tests (incl. reasoning toggle, skill learning, RunPod wiring)

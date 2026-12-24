@@ -176,7 +176,7 @@ pub fn run_agent_turn(
         // Execute each requested tool call and append tool result message
         for tc in resp.tool_calls {
             if !print_mode {
-                write_stdout("  \x1b[38;2;72;224;252m▸\x1b[0m \x1b[1m${tc.name}\x1b[0m")
+                write_stdout("  \x1b[38;2;225;29;72m▸\x1b[0m \x1b[1m${tc.name}\x1b[0m")
                 if sess.cfg.verbose {
                     write_stdout(" \x1b[2m${tc.arguments}\x1b[0m")
                 }
@@ -205,7 +205,7 @@ pub fn run_agent_turn(
 
             let switched = apply_config_switch(mut sess, res.switch_provider.clone(), res.switch_base_url.clone(), res.switch_model.clone(), res.switch_api_key.clone())
             if switched && !print_mode {
-                write_stdout("  \x1b[38;2;72;224;252m↻\x1b[0m Now using ${sess.cfg.provider.as_str()} / ${sess.cfg.model} at ${sess.cfg.base_url}\n")
+                write_stdout("  \x1b[38;2;255;90;60m↻\x1b[0m Now using ${sess.cfg.provider.as_str()} / ${sess.cfg.model} at ${sess.cfg.base_url}\n")
             }
 
             sess.messages.push(ChatMessage {
@@ -578,18 +578,18 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
 
     if cmd == "/model" || cmd == "/models" {
         if rest.is_empty() {
-            write_stdout("  Active: ${sess.cfg.provider.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
+            write_stdout("  Active: ${sess.cfg.provider.as_str()} / \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m\n")
             if choose_model_for_provider(sess.cfg.provider) is .Some(m) {
                 sess.cfg.model = m
                 persist_model_selection(sess.cfg.provider, sess.cfg.model)
-                write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[36m${sess.cfg.model}\x1b[0m\n")
+                write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m\n")
             } else {
                 write_stdout("  Model unchanged.\n")
             }
         } else {
             sess.cfg.model = rest.clone()
             persist_model_selection(sess.cfg.provider, sess.cfg.model)
-            write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[36m${sess.cfg.model}\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m\n")
         }
         return true
     }
@@ -613,7 +613,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             sess.tools_json = build_tools_json(p == .Claude)
             sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
             persist_model_selection(p, sess.cfg.model)
-            write_stdout("  \x1b[32m✓\x1b[0m Switched to ${p.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Switched to ${p.as_str()} / \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m\n")
         } else {
             write_stdout("  Provider unchanged (use openrouter, openai, claude, or runpod).\n")
         }
@@ -666,7 +666,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             sess.tools_json = build_tools_json(prov == .Claude)
             sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
             persist_model_selection(prov, sess.cfg.model)
-            write_stdout("  \x1b[32m✓\x1b[0m Logged in to ${prov.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m; API key saved to ~/.radsim/.env (0600).\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Logged in to ${prov.as_str()} / \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m; API key saved to ~/.radsim/.env (0600).\n")
         } else {
             write_stdout("  Cannot save API key: HOME is not set.\n")
         }
@@ -741,14 +741,14 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         sess.tools_json = build_tools_json(false)
         sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
         persist_model_selection(.OpenRouter, sess.cfg.model)
-        write_stdout("  \x1b[32m✓\x1b[0m Switched to OpenRouter / \x1b[36m${sess.cfg.model}\x1b[0m (cheapest/free model).\n")
+        write_stdout("  \x1b[32m✓\x1b[0m Switched to OpenRouter / \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m (cheapest/free model).\n")
         write_stdout("  Note: this model requires OPENROUTER_API_KEY (use /login openrouter to store one).\n")
         return true
     }
 
     if cmd == "/ratelimit" || cmd == "/rl" || cmd == "/limit" {
         if rest.is_empty() {
-            write_stdout("  Max turns per request: \x1b[36m${sess.cfg.max_turns}\x1b[0m\n")
+            write_stdout("  Max turns per request: \x1b[38;2;225;29;72m${sess.cfg.max_turns}\x1b[0m\n")
             write_stdout("  Usage: /ratelimit <N> (5..500, default 50)\n")
             return true
         }
@@ -762,9 +762,9 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             }
             sess.cfg.max_turns = clamped
             if save_setting("max_turns", "$clamped") {
-                write_stdout("  \x1b[32m✓\x1b[0m Max turns set to \x1b[36m$clamped\x1b[0m (range 5..500).\n")
+                write_stdout("  \x1b[32m✓\x1b[0m Max turns set to \x1b[38;2;225;29;72m$clamped\x1b[0m (range 5..500).\n")
             } else {
-                write_stdout("  \x1b[32m✓\x1b[0m Max turns set to \x1b[36m$clamped\x1b[0m (session only; settings not saved).\n")
+                write_stdout("  \x1b[32m✓\x1b[0m Max turns set to \x1b[38;2;225;29;72m$clamped\x1b[0m (session only; settings not saved).\n")
             }
         } else {
             write_stdout("  Invalid value '${rest.trim()}'. Usage: /ratelimit <N> (5..500)\n")
@@ -775,14 +775,14 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     if cmd == "/reasoning" {
         if rest.is_empty() {
             let state = if sess.cfg.show_reasoning { "ON" } else { "OFF" }
-            write_stdout("  Reasoning traces: \x1b[36m$state\x1b[0m (use /reasoning on|off|toggle)\n")
+            write_stdout("  Reasoning traces: \x1b[38;2;225;29;72m$state\x1b[0m (use /reasoning on|off|toggle)\n")
             return true
         }
         if toggle_reasoning_value(sess.cfg.show_reasoning, rest) is .Some(v) {
             sess.cfg.show_reasoning = v
             let _ok = save_setting("show_reasoning", bool_setting_literal(v))
             let state = if sess.cfg.show_reasoning { "ON" } else { "OFF" }
-            write_stdout("  \x1b[32m✓\x1b[0m Reasoning traces \x1b[36m$state\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Reasoning traces \x1b[38;2;225;29;72m$state\x1b[0m\n")
         } else {
             write_stdout("  Usage: /reasoning [on|off|toggle]\n")
         }
@@ -792,7 +792,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     if cmd == "/thinking" {
         if rest.is_empty() {
             let current = load_settings_string("reasoning_effort", "high")
-            write_stdout("  Thinking effort: \x1b[36m$current\x1b[0m (choices: low, medium, high)\n")
+            write_stdout("  Thinking effort: \x1b[38;2;225;29;72m$current\x1b[0m (choices: low, medium, high)\n")
             return true
         }
         let level = to_ascii_lower(rest.trim())
@@ -801,7 +801,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             return true
         }
         if save_setting("reasoning_effort", json_quote(level.clone())) {
-            write_stdout("  \x1b[32m✓\x1b[0m Thinking effort set to \x1b[36m$level\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Thinking effort set to \x1b[38;2;225;29;72m$level\x1b[0m\n")
         } else {
             write_stdout("  Failed to save reasoning_effort (HOME not set).\n")
         }
@@ -964,7 +964,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         let palettes = setup_palettes()
         if rest.is_empty() {
             let current = load_settings_string("theme_palette", "soft-neon")
-            write_stdout("  Theme palette: \x1b[36m$current\x1b[0m\n")
+            write_stdout("  Theme palette: \x1b[38;2;225;29;72m$current\x1b[0m\n")
             write_stdout("  Available palettes:\n")
             for p in palettes {
                 write_stdout("    ${p.key} — ${p.label}\n")
@@ -983,7 +983,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             return true
         }
         if save_setting("theme_palette", json_quote(found_key.clone())) {
-            write_stdout("  \x1b[32m✓\x1b[0m Theme palette set to \x1b[36m$found_key\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Theme palette set to \x1b[38;2;225;29;72m$found_key\x1b[0m\n")
         } else {
             write_stdout("  Failed to save theme_palette (HOME not set).\n")
         }
@@ -994,7 +994,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         let profiles = setup_font_profiles()
         if rest.is_empty() {
             let current = load_settings_string("theme_font_profile", "unicode")
-            write_stdout("  Font profile: \x1b[36m$current\x1b[0m\n")
+            write_stdout("  Font profile: \x1b[38;2;225;29;72m$current\x1b[0m\n")
             write_stdout("  Available profiles:\n")
             for p in profiles {
                 write_stdout("    ${p.key} — ${p.label}\n")
@@ -1013,7 +1013,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             return true
         }
         if save_setting("theme_font_profile", json_quote(found_key.clone())) {
-            write_stdout("  \x1b[32m✓\x1b[0m Font profile set to \x1b[36m$found_key\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Font profile set to \x1b[38;2;225;29;72m$found_key\x1b[0m\n")
         } else {
             write_stdout("  Failed to save theme_font_profile (HOME not set).\n")
         }
@@ -1024,7 +1024,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         let levels = setup_animation_levels()
         if rest.is_empty() {
             let current = load_settings_string("animation_level", "subtle")
-            write_stdout("  Animation level: \x1b[36m$current\x1b[0m (choices: full, subtle, off)\n")
+            write_stdout("  Animation level: \x1b[38;2;225;29;72m$current\x1b[0m (choices: full, subtle, off)\n")
             return true
         }
         let level = to_ascii_lower(rest.trim())
@@ -1039,7 +1039,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             return true
         }
         if save_setting("animation_level", json_quote(level.clone())) {
-            write_stdout("  \x1b[32m✓\x1b[0m Animation level set to \x1b[36m$level\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Animation level set to \x1b[38;2;225;29;72m$level\x1b[0m\n")
         } else {
             write_stdout("  Failed to save animation_level (HOME not set).\n")
         }
@@ -1161,7 +1161,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         if !r.output.ends_with("\n") { write_stdout("\n") }
         let switched = apply_config_switch(mut sess, r.switch_provider.clone(), r.switch_base_url.clone(), r.switch_model.clone(), r.switch_api_key.clone())
         if switched {
-            write_stdout("  \x1b[38;2;72;224;252m↻\x1b[0m Now using ${sess.cfg.provider.as_str()} / ${sess.cfg.model} at ${sess.cfg.base_url}\n")
+            write_stdout("  \x1b[38;2;255;90;60m↻\x1b[0m Now using ${sess.cfg.provider.as_str()} / ${sess.cfg.model} at ${sess.cfg.base_url}\n")
         }
         return true
     }
@@ -1208,7 +1208,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             sess.cfg.base_url = base_url
             sess.tools_json = build_tools_json(sess.cfg.provider == .Claude)
             sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
-            write_stdout("  \x1b[32m✓\x1b[0m Reloaded: ${sess.cfg.provider.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Reloaded: ${sess.cfg.provider.as_str()} / \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m\n")
         }
         return true
     }
@@ -1353,17 +1353,16 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
 pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client } {
     if sess.cfg.quiet && !sess.cfg.banner {
         print_compact_header(sess.cfg)
-    } else if sess.cfg.banner {
-        // Animation is opt-in (--banner or /banner) so startup stays instant by default.
-        play_boot_banner(true)
     } else {
-        play_boot_banner(false)
+        // The sanguine boot loader animates on a truecolor TTY and degrades to the
+        // settled banner on pipes/non-TTY output. --banner or /banner replays it.
+        play_boot_banner(true)
     }
-    write_stdout("  Type a prompt, or \x1b[36m/help\x1b[0m for commands, \x1b[36m/exit\x1b[0m to quit.\n\n")
+    write_stdout("  Type a prompt, or \x1b[38;2;225;29;72m/help\x1b[0m for commands, \x1b[38;2;225;29;72m/exit\x1b[0m to quit.\n\n")
 
     loop (running: bool = true) {
         if !running { break }
-        write_stdout("\x1b[38;2;72;224;252mradsim>\x1b[0m ")
+        write_stdout("\x1b[38;2;225;29;72m❯\x1b[0m \x1b[38;2;255;241;242mradsim>\x1b[0m ")
         let line = read_stdin_line()
         let trimmed = line.trim()
         if trimmed.is_empty() {
