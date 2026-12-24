@@ -368,6 +368,78 @@ pub fn render_font_text_block(text: str) -> str {
 
 pub fn font_family_name() -> str { "Sanguine" }
 
+// ── Sanguine agent text styles (PUA fallback aliases in Sanguine.ttf) ──────
+// Agent replies are mapped from ASCII to five Private Use Area blocks, each
+// mapped by Sanguine.ttf to a distinct style of the Sanguine glyphs. Terminals
+// fall back to the installed Sanguine family for those code points, so agent
+// text renders in Sanguine while the user's typed ASCII stays in the terminal's
+// normal font. Blocks live at U+E3E4 + style*95 (95 printable ASCII glyphs),
+// a PUA range unclaimed by JetBrains Mono / Nerd Font / system math fonts.
+const AGENT_PUA_BASE: u64 = 0xE3E4
+const AGENT_PUA_STRIDE: u64 = 95
+const AGENT_FONT_STYLE_COUNT: u64 = 5
+
+pub fn agent_font_style_names() -> Vec<str> {
+    ["classic", "bold", "italic", "bolditalic", "shadow"]
+}
+
+pub fn agent_font_style_key(index: u64) -> str {
+    let i = if index >= AGENT_FONT_STYLE_COUNT { 0 } else { index }
+    agent_font_style_names()[i].clone()
+}
+
+pub fn agent_font_style_label(index: u64) -> str {
+    let i = if index >= AGENT_FONT_STYLE_COUNT { 0 } else { index }
+    if i == 0 { "Sanguine Classic" }
+    else if i == 1 { "Sanguine Bold" }
+    else if i == 2 { "Sanguine Italic" }
+    else if i == 3 { "Sanguine Bold Italic" }
+    else { "Sanguine Shadow" }
+}
+
+/// Parse a style name/number (classic/bold/italic/bolditalic/shadow or 1-5).
+/// Returns .None for unknown values (including "off"/"plain"/"mono").
+pub fn parse_agent_font_style(raw: str) -> Option<u64> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "1" || l == "classic" || l == "regular" || l == "sanguine" { return .Some(0) }
+    if l == "2" || l == "bold" || l == "heavy" { return .Some(1) }
+    if l == "3" || l == "italic" || l == "slant" { return .Some(2) }
+    if l == "4" || l == "bolditalic" || l == "bold-italic" || l == "bold italic" || l == "bold_italic" { return .Some(3) }
+    if l == "5" || l == "shadow" || l == "extruded" || l == "3d" { return .Some(4) }
+    .None
+}
+
+pub fn agent_font_style_index(raw: str) -> u64 {
+    parse_agent_font_style(raw) ?? 0
+}
+
+/// Map printable ASCII (32..126) in `text` to the Sanguine PUA block for
+/// `style` (0..4). Newlines, tabs, control bytes and non-ASCII UTF-8 pass
+/// through unchanged. Pure and streaming-safe.
+pub fn to_sanguine_pua(text: str, style: u64) -> str {
+    let si = if style >= AGENT_FONT_STYLE_COUNT { 0 } else { style }
+    let block = AGENT_PUA_BASE + si * AGENT_PUA_STRIDE
+    let out = std.bytes.Bytes.with_capacity(text.len() * 3)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 32 && b <= 126 {
+            let cp = block + (b.to_u64() - 32)
+            out.push_byte((0xE0u64 | ((cp >> 12) & 0x0Fu64)).to_u8())
+            out.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+            out.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Map agent text to the classic Sanguine PUA block (style 0).
+pub fn to_sanguine_glyphs(text: str) -> str {
+    to_sanguine_pua(text, 0)
+}
+
+
 /// Compact 4-row half-block "RADSIM" wordmark in the Sanguine typeface.
 /// Uses ▀ ▄ █ over two pixel rows per line with a smooth per-column
 /// crimson→ember gradient when truecolor.

@@ -1025,6 +1025,9 @@ _ART = {
 
 FIRST_CODE = 32
 LAST_CODE = 126
+PUA_BASE = 0xE3E4  # agent-only Sanguine glyph aliases (unclaimed by terminal/Nerd fonts)
+PUA_STRIDE = LAST_CODE - FIRST_CODE + 1  # 95 glyphs per style
+STYLE_NAMES = ["classic", "bold", "italic", "bolditalic", "shadow"]
 
 
 def parse_art(raw: str) -> list[str]:
@@ -1058,15 +1061,40 @@ def glyph_table() -> dict[int, list[str]]:
 
 
 # ── Outline construction ─────────────────────────────────────────────────
-def glyph_contours(rows: list[str]) -> list[list[tuple[int, int]]]:
-    """Turn a 5x8 pixel master into chamfered TrueType contours.
+def glyph_contours(rows: list[str], style: str = "classic") -> list[list[tuple[int, int]]]:
+    """Turn a 5x8 pixel master into chamfered TrueType contours for one style.
 
     Each on pixel becomes a clockwise polygon. A corner of a pixel is chamfered
     at 45 degrees when both orthogonal neighbours on that corner are off, so
     convex corners of strokes become faceted cuts while neighbouring pixels
     keep shared edges intact (no overlaps, no gaps).
+
+    Styles:
+      classic     original faceted Sanguine
+      bold        strokes expanded (heavier weight)
+      italic      condensed + slanted right
+      bolditalic  bold weight with italic slant
+      shadow      block drop-shadow extrusion (3D blood-embossed look)
     """
     on = [[ch == "#" for ch in row] for row in rows]
+    if style == "shadow":
+        shadow = [row[:] for row in on]
+        for r in range(ROWS):
+            for c in range(COLS):
+                if not on[r][c]:
+                    continue
+                if r + 1 < ROWS:
+                    shadow[r + 1][c] = True
+                if c + 1 < COLS:
+                    shadow[r][c + 1] = True
+                if r + 1 < ROWS and c + 1 < COLS:
+                    shadow[r + 1][c + 1] = True
+        on = shadow
+
+    grow_x = 20 if style in ("bold", "bolditalic") else 0
+    grow_y = 14 if style in ("bold", "bolditalic") else 0
+    italic = style in ("italic", "bolditalic")
+
     contours: list[list[tuple[int, int]]] = []
     for r in range(ROWS):
         for c in range(COLS):
@@ -1081,10 +1109,10 @@ def glyph_contours(rows: list[str]) -> list[list[tuple[int, int]]]:
             bl = (not n_down) and (not n_left)
             br = (not n_down) and (not n_right)
 
-            x0 = LEFT + c * PX_W
-            x1 = x0 + PX_W
-            ytop = (7 - r) * PX_H
-            ybot = (6 - r) * PX_H
+            x0 = LEFT + c * PX_W - grow_x
+            x1 = LEFT + (c + 1) * PX_W + grow_x
+            ytop = (7 - r) * PX_H + grow_y
+            ybot = (6 - r) * PX_H - grow_y
             cx, cy = CHAMFER_X, CHAMFER_Y
 
             pts: list[tuple[int, int]] = []
@@ -1100,13 +1128,18 @@ def glyph_contours(rows: list[str]) -> list[list[tuple[int, int]]]:
                 pts.append((x1 - cx, ybot))
             pts.append((x0 + (cx if bl else 0), ybot))
 
-            cleaned: list[tuple[int, int]] = []
-            for p in pts:
-                if not cleaned or cleaned[-1] != p:
-                    cleaned.append(p)
-            if len(cleaned) > 1 and cleaned[0] == cleaned[-1]:
-                cleaned.pop()
-            contours.append(cleaned)
+            clean: list[tuple[int, int]] = []
+            for px, py in pts:
+                if italic:
+                    px2 = round(360 + (px - 360) * 0.82 + py * 0.09)
+                    py2 = py
+                else:
+                    px2, py2 = px, py
+                if not clean or clean[-1] != (px2, py2):
+                    clean.append((px2, py2))
+            if len(clean) > 1 and clean[0] == clean[-1]:
+                clean.pop()
+            contours.append(clean)
     return contours
 
 
@@ -1150,7 +1183,14 @@ def build_ttf(table: dict[int, list[str]]) -> tuple[bytes, dict]:
 
     all_contours: list[list[list[tuple[int, int]]]] = [[]]  # gid 0 = .notdef (empty)
     for code in glyph_ids:
-        all_contours.append(glyph_contours(table[code]))
+        all_contours.append(glyph_contours(table[code], "classic"))
+    # Extra style blocks: gid start for styles 1..4 (style 0 aliases classic gids 1..95)
+    style_gid_start: dict[int, int] = {0: 1}
+    for si in range(1, len(STYLE_NAMES)):
+        style_gid_start[si] = len(all_contours)
+        for code in glyph_ids:
+            all_contours.append(glyph_contours(table[code], STYLE_NAMES[si]))
+    num_glyphs = len(all_contours)
 
     glyf = bytearray()
     loca = [0]
@@ -1207,13 +1247,32 @@ def build_ttf(table: dict[int, list[str]]) -> tuple[bytes, dict]:
     # loca (long format: uint32 offsets)
     loca_bytes = b"".join(struct.pack(">I", off) for off in loca)
 
-    # cmap format 4
-    seg_count = 2
-    end_codes = [LAST_CODE, 0xFFFF]
-    start_codes = [FIRST_CODE, 0xFFFF]
-    id_deltas = [(1 - FIRST_CODE) & 0xFFFF, 1]  # 0xFFFF maps to gid 0
-    id_range_offsets = [0, 0]
-    sub = struct.pack(">HHHHHHH", 4, 16 + 8 * seg_count, 0, seg_count * 2, 4, 1, 0)
+    # cmap format 4: ASCII 32..126 plus a Private Use Area alias range
+    # U+EA00..U+EA5E mapped to the same Sanguine glyphs. The PUA aliases let a
+    # terminal font fallback (e.g. Ghostty via fontconfig) render agent-only
+    # text in Sanguine while the user's typed ASCII stays in their terminal font.
+    end_codes = [LAST_CODE]
+    start_codes = [FIRST_CODE]
+    id_deltas = [(1 - FIRST_CODE) & 0xFFFF]
+    id_range_offsets = [0]
+    for si in range(len(STYLE_NAMES)):
+        seg_start = PUA_BASE + si * PUA_STRIDE
+        seg_end = seg_start + PUA_STRIDE - 1
+        gid_start = style_gid_start[si]
+        start_codes.append(seg_start)
+        end_codes.append(seg_end)
+        id_deltas.append((gid_start - seg_start) & 0xFFFF)
+        id_range_offsets.append(0)
+    end_codes.append(0xFFFF)
+    start_codes.append(0xFFFF)
+    id_deltas.append(1)
+    id_range_offsets.append(0)
+    seg_count = len(end_codes)
+    es = seg_count.bit_length() - 1
+    search_range = (1 << es) * 2
+    entry_selector = es
+    range_shift = seg_count * 2 - search_range
+    sub = struct.pack(">HHHHHHH", 4, 16 + 8 * seg_count, 0, seg_count * 2, search_range, entry_selector, range_shift)
     sub += b"".join(struct.pack(">H", e) for e in end_codes)
     sub += struct.pack(">H", 0)
     sub += b"".join(struct.pack(">H", s) for s in start_codes)
