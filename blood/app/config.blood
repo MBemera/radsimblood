@@ -73,6 +73,7 @@ pub struct CliArgs {
     pub yes: bool = false
     pub safe: bool = false
     pub no_stream: bool = false
+    pub show_reasoning: Option<bool> = .None
     pub list_models: Option<str> = .None
     pub continue_session: bool = false
     pub session: Option<str> = .None
@@ -97,8 +98,10 @@ pub struct Config {
     pub api_key: str
     pub base_url: str
     pub stream: bool = true
+    pub show_reasoning: bool = true
     pub auto_confirm: bool = false
     pub safe_mode: bool = false
+    pub teach_mode: bool = false
     pub quiet: bool = false
     pub banner: bool = false
     pub no_context_files: bool = false
@@ -167,6 +170,12 @@ pub fn parse_cli_args(args: [str]) -> CliArgs {
             i += 1
         } else if a == "--no-stream" {
             res.no_stream = true
+            i += 1
+        } else if a == "--no-reasoning" {
+            res.show_reasoning = .Some(false)
+            i += 1
+        } else if a == "--reasoning" || a == "--show-reasoning" {
+            res.show_reasoning = .Some(true)
             i += 1
         } else if a == "--list-models" {
             if i + 1 < args.len() && !args[i + 1].starts_with("-") {
@@ -289,6 +298,8 @@ Options:
   -y, --yes                Auto-confirm actions without prompting
       --safe, --confirm    Confirmation-prompted safe mode for writes and shell commands
       --no-stream          Disable SSE streaming responses
+      --reasoning          Show reasoning traces in chat (also /reasoning on|off)
+      --no-reasoning       Hide reasoning traces in chat
       --list-models [Q]    List available models (optional substring filter) and exit
   -c, --continue           Continue the most recent saved session for the current directory
       --session ID|PATH    Resume a saved session by ID or file path
@@ -309,7 +320,8 @@ Environment variables:
   RADSIM_PROVIDER          Default provider (openrouter, openai, claude, runpod)
   RADSIM_MODEL             Default model ID
   RADSIM_API_KEY           API key override
-  RADSIM_BASE_URL          Override API base URL (e.g. local mock server or vLLM)
+  RADSIM_BASE_URL          Override API base URL (e.g. local mock server, saved RunPod endpoint)
+  RADSIM_REASONING         Show reasoning traces in chat (on/off)
   OPENROUTER_API_KEY       OpenRouter API key
   OPENAI_API_KEY           OpenAI API key
   ANTHROPIC_API_KEY        Anthropic Claude API key
@@ -395,6 +407,143 @@ pub fn load_settings_string(key: str, fallback: str) -> str needs { std.sys.Env,
     fallback.clone()
 }
 
+pub fn parse_bool_toggle(raw: str) -> Option<bool> {
+    let lower = to_ascii_lower(raw.trim())
+    if lower == "on" || lower == "true" || lower == "yes" || lower == "1" {
+        return .Some(true)
+    }
+    if lower == "off" || lower == "false" || lower == "no" || lower == "0" {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn bool_setting_literal(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Parse a boolean (or "true"/"false"/"on"/"off" string) field from settings.json text.
+pub fn parse_settings_bool(raw_settings_json: str, key: str, fallback: bool) -> bool {
+    if raw_settings_json.trim().is_empty() {
+        return fallback
+    }
+    let cur = std.json.Cursor.new(raw_settings_json)
+    let found = cur.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    if found is .Some(field) {
+        let kind = field.kind() catch { std.json.Bad { .. } => return fallback }
+        match kind {
+            .Bool => {
+                return field.as_bool() catch { std.json.Bad { .. } => fallback }
+            },
+            .Str => {
+                let s = field.as_str() catch { std.json.Bad { .. } => return fallback }
+                return parse_bool_toggle(s) ?? fallback
+            },
+            _ => return fallback,
+        }
+    }
+    fallback
+}
+
+pub fn parse_settings_u64(raw_settings_json: str, key: str, fallback: u64) -> u64 {
+    if raw_settings_json.trim().is_empty() {
+        return fallback
+    }
+    let cur = std.json.Cursor.new(raw_settings_json)
+    let found = cur.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    if found is .Some(field) {
+        let num = try { field.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        if num > 0 {
+            return num
+        }
+        let text = try { field.as_str()? } catch { std.json.Bad { .. } => "" }
+        if parse_u64_digits(text) is .Some(parsed) {
+            return parsed
+        }
+    }
+    fallback
+}
+
+priv fn load_settings_raw() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let p = std.path.join(std.path.join(home, ".radsim"), "settings.json")
+            return try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+        }
+    }
+    ""
+}
+
+pub fn resolve_reasoning_preference(cli_value: Option<bool>, env_raw: Option<str>, settings_raw: str, default_value: bool) -> bool {
+    if cli_value is .Some(v) {
+        return v
+    }
+    if env_raw is .Some(raw) {
+        if parse_bool_toggle(raw) is .Some(v) {
+            return v
+        }
+    }
+    parse_settings_bool(settings_raw, "show_reasoning", default_value)
+}
+
+pub fn resolve_show_reasoning(cli: CliArgs) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dotenv = load_radsim_dotenv()
+    let env_raw = lookup_env_or_dotenv("RADSIM_REASONING", dotenv)
+    let settings_raw = if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let p = std.path.join(std.path.join(home, ".radsim"), "settings.json")
+            try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    resolve_reasoning_preference(cli.show_reasoning, env_raw, settings_raw, true)
+}
+
+/// Read the api key from ~/.runpod/config.toml when present (never logged).
+pub fn read_runpodctl_apikey() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let p = std.path.join(std.path.join(home, ".runpod"), "config.toml")
+            let text = try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            if !text.is_empty() {
+                for line in text.lines() {
+                    let t = line.trim()
+                    if t.starts_with("apikey") && t.len() > 6 {
+                        let rest = t[6..].trim()
+                        if rest.starts_with("=") {
+                            let raw = rest[1..].trim()
+                            let val = if raw.len() >= 2 && (
+                                (raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"') ||
+                                (raw.byte(0) == '\'' && raw.byte(raw.len() - 1) == '\'')
+                            ) {
+                                raw[1..raw.len() - 1].clone()
+                            } else {
+                                raw.clone()
+                            }
+                            if !val.trim().is_empty() {
+                                return .Some(val)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 pub fn resolve_api_key_for_provider(p: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
     let dotenv = load_radsim_dotenv()
     if lookup_env_or_dotenv("RADSIM_API_KEY", dotenv) is .Some(k) {
@@ -402,6 +551,11 @@ pub fn resolve_api_key_for_provider(p: Provider) -> str needs { std.sys.Env, std
     }
     if lookup_env_or_dotenv(provider_env_var(p), dotenv) is .Some(k) {
         return k
+    }
+    if p == .RunPod {
+        if read_runpodctl_apikey() is .Some(k) {
+            return k
+        }
     }
     ""
 }
@@ -411,8 +565,14 @@ pub fn resolve_base_url_for_provider(p: Provider) -> str needs { std.sys.Env, st
     if lookup_env_or_dotenv("RADSIM_BASE_URL", dotenv) is .Some(u) {
         return u
     }
-    if p == .RunPod && lookup_env_or_dotenv("RUNPOD_BASE_URL", dotenv) is .Some(u) {
-        return u
+    if p == .RunPod {
+        if lookup_env_or_dotenv("RUNPOD_BASE_URL", dotenv) is .Some(u) {
+            return u
+        }
+        let saved = load_settings_string("runpod_base_url", "")
+        if !saved.is_empty() {
+            return saved
+        }
     }
     default_base_url_for(p)
 }
@@ -454,6 +614,17 @@ pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } 
 
     // Base URL resolution: RADSIM_BASE_URL > RUNPOD_BASE_URL (for runpod) > provider default
     let base_url = resolve_base_url_for_provider(provider)
+    let settings_raw = load_settings_raw()
+    let auto_confirm = if cli.yes { true } else { parse_settings_bool(settings_raw, "auto_confirm", false) }
+    let teach_mode = parse_settings_bool(settings_raw, "teach_mode", false)
+    let max_turns_raw = parse_settings_u64(settings_raw, "max_turns", 50u64)
+    let max_turns = if max_turns_raw < 5u64 {
+        5u64
+    } else if max_turns_raw > 500u64 {
+        500u64
+    } else {
+        max_turns_raw
+    }
 
     Config {
         provider: provider,
@@ -461,14 +632,17 @@ pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } 
         api_key: api_key,
         base_url: base_url,
         stream: !cli.no_stream,
-        auto_confirm: cli.yes,
+        show_reasoning: resolve_show_reasoning(cli),
+        auto_confirm: auto_confirm,
         safe_mode: cli.safe,
+        teach_mode: teach_mode,
         quiet: cli.quiet,
         banner: cli.banner,
         no_context_files: cli.no_context_files,
         context_file: cli.context_file.clone(),
         verbose: cli.verbose,
         print_mode: cli.print_mode,
+        max_turns: max_turns,
     }
 }
 

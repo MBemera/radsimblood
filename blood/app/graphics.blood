@@ -898,24 +898,24 @@ pub fn print_compact_header(cfg: Config) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => () }
 }
 
-/// TrueColor gradient progress bar.
+/// TrueColor gradient progress bar: thin gradient fill, dim track, dim percent.
 pub fn render_progress_bar(ratio: f32, width: u64) -> str {
     let r = clamp01(ratio)
     let filled = (r * width.to_f32() + 0.5).to_u64()
-    let out = "["
+    let out = ""
     for i in 0..width {
         if i < filled {
             let t = if width > 1 { i.to_f32() / (width - 1).to_f32() } else { 0.0 }
             let cr = to_u8_rgb(lerp_f32(0.28, 0.78, t))
             let cg = to_u8_rgb(lerp_f32(0.88, 0.50, t))
             let cb = to_u8_rgb(lerp_f32(0.99, 0.94, t))
-            out.push("\x1b[38;2;$cr;$cg;${cb}m█\x1b[0m")
+            out.push("\x1b[38;2;$cr;$cg;${cb}m━\x1b[0m")
         } else {
-            out.push("\x1b[2m░\x1b[0m")
+            out.push("\x1b[2m─\x1b[0m")
         }
     }
     let pct = (r * 100.0 + 0.5).to_u64()
-    out.push("] $pct%")
+    out.push(" \x1b[2m$pct%\x1b[0m")
     out
 }
 
@@ -937,13 +937,44 @@ pub fn render_sparkline(values: [u64]) -> str {
     out
 }
 
-/// Token usage meter with progress bar + sparkline.
-pub fn render_usage_meter(input_tokens: u64, output_tokens: u64, history: [u64]) -> str {
+/// Compact human-readable token counts: 999 → "999", 1234 → "1.2k", 456789 → "456.8k", 1250000 → "1.3M".
+pub fn format_tokens_compact(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 1_000_000 {
+        let scaled = (n + 50) / 100
+        return compact_scaled(scaled, "k")
+    }
+    compact_scaled((n + 50_000) / 100_000, "M")
+}
+
+priv fn compact_scaled(scaled_tenths: u64, unit: str) -> str {
+    let whole = scaled_tenths / 10
+    let tenth = scaled_tenths % 10
+    if tenth == 0 { return "${whole}$unit" }
+    "${whole}.${tenth}$unit"
+}
+
+/// Rate with one decimal: 41.2 → "41.2", 87.96 → "88".
+pub fn format_rate(speed: f32) -> str {
+    let scaled = (speed * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let tenth = scaled % 10
+    if tenth == 0 { return "$whole" }
+    "${whole}.${tenth}"
+}
+
+/// Token usage meter: compact counts, generation speed, clean gradient bar, sparkline.
+pub fn render_usage_meter(input_tokens: u64, output_tokens: u64, history: [u64], tokens_per_sec: f32) -> str {
     let total = input_tokens + output_tokens
     let ratio = clamp01(total.to_f32() / 128000.0)
-    let bar = render_progress_bar(ratio, 18)
-    let spark = if history.is_empty() { "" } else { "  ${render_sparkline(history)}" }
-    "  \x1b[2mtokens:\x1b[0m in=$input_tokens out=$output_tokens total=$total  $bar$spark"
+    let bar = render_progress_bar(ratio, 16)
+    let speed = if tokens_per_sec >= 1.0 {
+        " \x1b[38;2;72;224;252m${format_rate(tokens_per_sec)} tok/s\x1b[0m"
+    } else {
+        ""
+    }
+    let spark = if history.is_empty() { "" } else { " ${render_sparkline(history)}" }
+    "  ${format_tokens_compact(total)} \x1b[2mtok\x1b[0m \x1b[2m· in\x1b[0m ${format_tokens_compact(input_tokens)} \x1b[2m· out\x1b[0m ${format_tokens_compact(output_tokens)}$speed  $bar$spark"
 }
 
 /// Motion-eased spinner glyph for active tool/API work.

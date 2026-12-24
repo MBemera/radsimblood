@@ -1,0 +1,648 @@
+namespace radsim_blood
+
+pub struct CustomCommand {
+    pub name: str
+    pub description: str
+    pub prompt: str
+    pub created_by: str
+}
+
+pub fn commands_file_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("RADSIM_COMMANDS_FILE") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return trimmed.clone()
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(std.path.join(trimmed, ".radsim"), "commands.json")
+        }
+    }
+    ".radsim_commands.json"
+}
+
+pub fn normalize_command_name(raw: str) -> str {
+    let mut_trimmed = raw.trim()
+    // Strip one or more leading slashes, then trim again.
+    let body = mut_trimmed
+    while body.starts_with("/") {
+        body = body[1..].trim()
+    }
+    let lower = to_ascii_lower(body)
+    if lower.is_empty() || lower.len() > 32 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return ""
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn reserved_command_names() -> Vec<str> {
+    [
+        "help", "h", "?", "commands", "cmds", "tools", "clear", "c", "new", "fresh",
+        "provider", "switch", "swap", "model", "models", "login", "logout", "free",
+        "ratelimit", "rl", "limit", "theme", "palette", "font", "glyphs", "animations",
+        "anim", "usage", "cost", "export", "resume", "settings", "set", "thinking",
+        "teach", "t", "modes", "direct", "safe", "auto", "show", "reasoning", "skills",
+        "skill", "runpod", "self", "selfmod", "banner", "save", "setup", "onboarding",
+        "tasks", "memory", "mem", "cmd", "plan", "p", "kill", "stop", "abort", "good",
+        "improve", "stats", "reset", "copy", "cp", "undo", "evolve", "exit", "quit",
+        "q", "subagent", "sub", "background", "bg", "job", "jobs", "cron", "mcp",
+        "telegram", "tg", "live", "awake", "caffeinate", "sandbox", "panning", "pan",
+        "complexity", "cx", "stress", "adversarial", "archaeology", "arch", "dead",
+        "hook", "hooks", "trust",
+    ]
+}
+
+pub fn is_reserved_command_name(name: str) -> bool {
+    let raw = name.trim()
+    if raw.is_empty() {
+        return false
+    }
+    let mut_bare = raw
+    while mut_bare.starts_with("/") {
+        mut_bare = mut_bare[1..].trim()
+    }
+    if to_ascii_lower(mut_bare) == "?" {
+        return true
+    }
+    let norm = normalize_command_name(name)
+    if norm.is_empty() {
+        return false
+    }
+    for r in reserved_command_names() {
+        if r == norm {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate_custom_command_name(raw: str) -> str {
+    let norm = normalize_command_name(raw)
+    if norm.is_empty() {
+        return ""
+    }
+    if is_reserved_command_name(norm) {
+        return ""
+    }
+    norm
+}
+
+fn first_chars_description(prompt: str) -> str {
+    let t = prompt.trim()
+    let flat = t.replace("\n", " ")
+    let ft = flat.trim()
+    let cut = if ft.len() > 60 { ft.floor_char_boundary(60) } else { ft.len() }
+    ft[0..cut].trim().clone()
+}
+
+pub fn encode_custom_commands_json(cmds: [CustomCommand]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256 + cmds.len() * 128)
+    b.push_str("{\"version\":1,\"commands\":[")
+    for i in 0..cmds.len() {
+        if i > 0 { b.push_str(",") }
+        let c = cmds[i]
+        b.push_str("{\"name\":")
+        std.json.push_str(mut b, c.name)
+        b.push_str(",\"description\":")
+        std.json.push_str(mut b, c.description)
+        b.push_str(",\"prompt\":")
+        std.json.push_str(mut b, c.prompt)
+        b.push_str(",\"created_by\":")
+        std.json.push_str(mut b, c.created_by)
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn decode_custom_command_elem(item: std.json.Cursor) -> CustomCommand {
+    let name = item.str_or("name", "") catch { std.json.Bad { .. } => "" }
+    let description = item.str_or("description", "") catch { std.json.Bad { .. } => "" }
+    let prompt = item.str_or("prompt", "") catch { std.json.Bad { .. } => "" }
+    let created_by = item.str_or("created_by", "agent") catch { std.json.Bad { .. } => "agent" }
+    CustomCommand {
+        name: name,
+        description: description,
+        prompt: prompt,
+        created_by: created_by,
+    }
+}
+
+pub fn decode_custom_commands_json(raw: str) -> Vec<CustomCommand> {
+    let out: Vec<CustomCommand> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    if trimmed.starts_with("[") {
+        loop (i: u64 = 0) {
+            let elem_opt = cur.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(item) = elem_opt else { break }
+            let cmd = decode_custom_command_elem(item)
+            if !cmd.name.trim().is_empty() {
+                out.push(cmd)
+            }
+            continue(i + 1)
+        }
+        return out
+    }
+    let arr_opt = cur.opt_field("commands") catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr) {
+        loop (i: u64 = 0) {
+            let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(item) = elem_opt else { break }
+            let cmd = decode_custom_command_elem(item)
+            if !cmd.name.trim().is_empty() {
+                out.push(cmd)
+            }
+            continue(i + 1)
+        }
+    }
+    out
+}
+
+pub fn load_custom_commands_at(file_path: str) -> Vec<CustomCommand> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(file_path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    decode_custom_commands_json(text)
+}
+
+pub fn save_custom_commands_at(file_path: str, cmds: [CustomCommand]) -> bool needs { std.sys.Fs } {
+    let encoded = encode_custom_commands_json(cmds)
+    let parent_dir = try { std.path.parent(file_path)? } catch { NotFound { .. } => "" }
+    if !parent_dir.is_empty() && parent_dir != "." {
+        try { std.sys.Fs.make_dir_all(parent_dir)? } catch { std.sys.IoError { .. } => return false }
+    }
+    try { std.sys.write_text(file_path, encoded)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn load_custom_commands() -> Vec<CustomCommand> needs { std.sys.Env, std.sys.Fs } {
+    load_custom_commands_at(commands_file_path())
+}
+
+pub fn find_custom_command_at(file_path: str, name: str) -> Option<CustomCommand> needs { std.sys.Fs } {
+    let norm = normalize_command_name(name)
+    if norm.is_empty() {
+        return .None
+    }
+    let cmds = load_custom_commands_at(file_path)
+    for c in cmds {
+        if normalize_command_name(c.name) == norm {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+pub fn add_custom_command_at(
+    file_path: str,
+    name: str,
+    description: str,
+    prompt: str,
+    created_by: str,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    let norm = validate_custom_command_name(name)
+    if norm.is_empty() {
+        return false
+    }
+    if prompt.trim().is_empty() {
+        return false
+    }
+    let desc_final = if description.trim().is_empty() {
+        first_chars_description(prompt)
+    } else {
+        description.trim().clone()
+    }
+    let by_final = if created_by.trim().is_empty() {
+        "agent".clone()
+    } else {
+        created_by.trim().clone()
+    }
+    let cmds = load_custom_commands_at(file_path)
+    let found = false
+    for i in 0..cmds.len() {
+        if normalize_command_name(cmds[i].name) == norm {
+            if !overwrite {
+                return false
+            }
+            cmds[i] = CustomCommand {
+                name: norm.clone(),
+                description: desc_final.clone(),
+                prompt: prompt.clone(),
+                created_by: by_final.clone(),
+            }
+            found = true
+        }
+    }
+    if !found {
+        cmds.push(CustomCommand {
+            name: norm,
+            description: desc_final,
+            prompt: prompt.clone(),
+            created_by: by_final,
+        })
+    }
+    save_custom_commands_at(file_path, cmds)
+}
+
+pub fn remove_custom_command_at(file_path: str, name: str) -> bool needs { std.sys.Fs } {
+    let norm = normalize_command_name(name)
+    if norm.is_empty() {
+        return false
+    }
+    let cmds = load_custom_commands_at(file_path)
+    let kept: Vec<CustomCommand> = []
+    let removed = false
+    for c in cmds {
+        if normalize_command_name(c.name) == norm {
+            removed = true
+        } else {
+            kept.push(c.clone())
+        }
+    }
+    if !removed {
+        return false
+    }
+    save_custom_commands_at(file_path, kept)
+}
+
+pub fn expand_command_template(template: str, args: str) -> str {
+    let has_placeholder = template.contains("{{args}}") || template.contains("$$ARGUMENTS")
+    let body = template.replace("{{args}}", args).replace("$$ARGUMENTS", args)
+    let out = body.trim().clone()
+    if !has_placeholder && !args.trim().is_empty() {
+        out.push("\n\nArguments: ")
+        out.push(args.trim())
+    }
+    out.trim().clone()
+}
+
+pub fn expand_custom_input_at(file_path: str, input: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("/") || trimmed == "/" {
+        return .None
+    }
+    let after_slash = trimmed[1..].trim()
+    if after_slash.is_empty() {
+        return .None
+    }
+    let (name_raw, rest) = split_first_token(after_slash)
+    let norm = normalize_command_name(name_raw)
+    if norm.is_empty() {
+        return .None
+    }
+    if find_custom_command_at(file_path, norm) is .Some(cmd) {
+        return .Some(expand_command_template(cmd.prompt, rest))
+    }
+    .None
+}
+
+pub fn render_custom_commands_at(file_path: str) -> str needs { std.sys.Fs } {
+    let cmds = load_custom_commands_at(file_path)
+    if cmds.is_empty() {
+        return "No custom commands yet. Create one with /cmd create <name> <prompt> or ask the agent to create it."
+    }
+    let out = "Custom commands (${cmds.len()}):"
+    for c in cmds {
+        out.push("\n  /${c.name} — ${c.description} (${c.created_by})")
+    }
+    out
+}
+
+pub fn render_custom_command_detail_at(file_path: str, name: str) -> str needs { std.sys.Fs } {
+    if find_custom_command_at(file_path, name) is .Some(c) {
+        return "/${c.name} — ${c.description} (created by ${c.created_by})\nPrompt template:\n${c.prompt}"
+    }
+    let norm = normalize_command_name(name)
+    if !norm.is_empty() {
+        return "Custom command not found: /$norm"
+    }
+    "Custom command not found: ${name.trim()}"
+}
+
+priv fn split_first_token(raw: str) -> (str, str) {
+    let t = raw.trim()
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            return (t[0..i].clone(), t[i..].trim().clone())
+        }
+        i += 1
+    }
+    (t.clone(), "")
+}
+
+pub fn run_custom_command_tool_at(args_json: str, file_path: str) -> ToolResult needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(args_json)
+    let action_raw = cur.str_or("action", "") catch { std.json.Bad { .. } => "" }
+    let action = to_ascii_lower(action_raw.trim())
+
+    if action.is_empty() {
+        return ToolResult {
+            ok: false,
+            output: "custom_command: missing required parameter 'action' (use create, list, show, delete, or run)",
+        }
+    }
+
+    if action == "create" {
+        let name = cur.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        let description = cur.str_or("description", "") catch { std.json.Bad { .. } => "" }
+        let prompt = cur.str_or("prompt", "") catch { std.json.Bad { .. } => "" }
+        let overwrite = cur.bool_or("overwrite", false) catch { std.json.Bad { .. } => false }
+        let created_by = cur.str_or("created_by", "agent") catch { std.json.Bad { .. } => "agent" }
+        let norm = normalize_command_name(name)
+        if norm.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "custom_command/create: invalid command name '${name.trim()}'. Use lowercase letters, digits, '_' or '-' (max 32 chars).",
+            }
+        }
+        if is_reserved_command_name(norm) {
+            return ToolResult {
+                ok: false,
+                output: "custom_command/create: '/$norm' is reserved by a built-in command. Pick another name.",
+            }
+        }
+        if prompt.trim().is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "custom_command/create: missing required non-empty 'prompt'.",
+            }
+        }
+        let creator = if created_by.trim().is_empty() { "agent".clone() } else { created_by.trim().clone() }
+        if !overwrite && find_custom_command_at(file_path, norm) is .Some(_) {
+            return ToolResult {
+                ok: false,
+                output: "custom_command/create: custom command /$norm already exists (pass overwrite: true to replace it).",
+            }
+        }
+        if !add_custom_command_at(file_path, norm.clone(), description, prompt, creator, overwrite) {
+            return ToolResult {
+                ok: false,
+                output: "custom_command/create: failed to save custom command /$norm.",
+            }
+        }
+        let desc_line = if description.trim().is_empty() {
+            first_chars_description(prompt)
+        } else {
+            description.trim().clone()
+        }
+        return ToolResult {
+            ok: true,
+            output: "Created custom command /$norm — $desc_line\nInvoke it with /$norm or view it with /cmd show $norm.",
+        }
+    }
+
+    if action == "list" {
+        return ToolResult { ok: true, output: render_custom_commands_at(file_path) }
+    }
+
+    if action == "show" {
+        let name = cur.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        let norm = normalize_command_name(name)
+        if norm.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "custom_command/show: missing or invalid 'name'.",
+            }
+        }
+        if find_custom_command_at(file_path, norm) is .Some(_) {
+            return ToolResult { ok: true, output: render_custom_command_detail_at(file_path, norm) }
+        }
+        return ToolResult {
+            ok: false,
+            output: "custom_command/show: custom command not found: /$norm",
+        }
+    }
+
+    if action == "delete" {
+        let name = cur.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        let norm = normalize_command_name(name)
+        if norm.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "custom_command/delete: missing or invalid 'name'.",
+            }
+        }
+        if remove_custom_command_at(file_path, norm.clone()) {
+            return ToolResult { ok: true, output: "Deleted custom command /$norm." }
+        }
+        return ToolResult {
+            ok: false,
+            output: "custom_command/delete: custom command not found: /$norm",
+        }
+    }
+
+    if action == "run" {
+        let name = cur.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        let run_args = cur.str_or("args", "") catch { std.json.Bad { .. } => "" }
+        let norm = normalize_command_name(name)
+        if norm.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "custom_command/run: missing or invalid 'name'.",
+            }
+        }
+        if find_custom_command_at(file_path, norm) is .Some(cmd) {
+            return ToolResult {
+                ok: true,
+                output: expand_command_template(cmd.prompt, run_args),
+            }
+        }
+        return ToolResult {
+            ok: false,
+            output: "custom_command/run: custom command not found: /$norm",
+        }
+    }
+
+    ToolResult {
+        ok: false,
+        output: "custom_command: unknown action '$action' (use create, list, show, delete, or run)",
+    }
+}
+
+pub fn run_custom_command_tool(args_json: str, cwd: str) -> ToolResult needs { std.sys.Env, std.sys.Fs } {
+    let _ = cwd
+    run_custom_command_tool_at(args_json, commands_file_path())
+}
+
+priv fn cmd_usage_text() -> str {
+    "Usage: /cmd [list | create <name> <prompt> | create <name> | <description> | <prompt> | show <name> | delete <name> | run <name> [args...]]"
+}
+
+priv fn parse_pipe_prompt(after_name: str) -> (str, str) {
+    let rest = after_name.trim()
+    if rest.starts_with("|") {
+        let after_bar = rest[1..].trim()
+        let second_bar = try { after_bar.find("|")? } catch { NotFound { .. } => return ("".clone(), after_bar.clone()) }
+        let desc = after_bar[0..second_bar].trim().clone()
+        let prompt = after_bar[second_bar + 1..].trim().clone()
+        return (desc, prompt)
+    }
+    let first_bar = try { rest.find("|")? } catch { NotFound { .. } => return ("".clone(), rest.clone()) }
+    let desc = rest[0..first_bar].trim().clone()
+    let prompt = rest[first_bar + 1..].trim().clone()
+    (desc, prompt)
+}
+
+pub fn run_cmd_command_at(rest: str, file_path: str) -> ToolResult needs { std.sys.Fs } {
+    let trimmed = rest.trim()
+    if trimmed.is_empty() || to_ascii_lower(trimmed) == "list" {
+        return ToolResult { ok: true, output: render_custom_commands_at(file_path) }
+    }
+    let (sub_raw, tail) = split_first_token(trimmed)
+    let sub = to_ascii_lower(sub_raw.trim())
+
+    if sub == "create" {
+        if tail.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "Usage: /cmd create <name> <prompt> or /cmd create <name> | <description> | <prompt>",
+            }
+        }
+        let (name_raw, after_name) = split_first_token(tail)
+        let norm = normalize_command_name(name_raw)
+        if norm.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "/cmd create: invalid command name '${name_raw.trim()}'. Use lowercase letters, digits, '_' or '-' (max 32 chars).",
+            }
+        }
+        if is_reserved_command_name(norm) {
+            return ToolResult {
+                ok: false,
+                output: "/cmd create: '/$norm' is reserved by a built-in command. Pick another name.",
+            }
+        }
+        if after_name.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "Usage: /cmd create <name> <prompt> or /cmd create <name> | <description> | <prompt>",
+            }
+        }
+        let (parsed_desc, parsed_prompt) = parse_pipe_prompt(after_name)
+        if parsed_prompt.trim().is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "Usage: /cmd create <name> <prompt> or /cmd create <name> | <description> | <prompt>",
+            }
+        }
+        let desc = if parsed_desc.trim().is_empty() {
+            first_chars_description(parsed_prompt)
+        } else {
+            parsed_desc.trim().clone()
+        }
+        if find_custom_command_at(file_path, norm) is .Some(_) {
+            return ToolResult {
+                ok: false,
+                output: "/cmd create: custom command /$norm already exists. Delete it first with /cmd delete $norm.",
+            }
+        }
+        if !add_custom_command_at(file_path, norm.clone(), desc.clone(), parsed_prompt, "user", false) {
+            return ToolResult {
+                ok: false,
+                output: "/cmd create: failed to save custom command /$norm.",
+            }
+        }
+        return ToolResult {
+            ok: true,
+            output: "Created custom command /$norm — $desc\nInvoke it with /$norm or view it with /cmd show $norm.",
+        }
+    }
+
+    if sub == "delete" {
+        if tail.is_empty() {
+            return ToolResult { ok: false, output: "Usage: /cmd delete <name>" }
+        }
+        let (name_raw, _rest) = split_first_token(tail)
+        let norm = normalize_command_name(name_raw)
+        if norm.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "/cmd delete: invalid command name '${name_raw.trim()}'.",
+            }
+        }
+        if remove_custom_command_at(file_path, norm.clone()) {
+            return ToolResult { ok: true, output: "Deleted custom command /$norm." }
+        }
+        return ToolResult {
+            ok: false,
+            output: "/cmd delete: custom command not found: /$norm",
+        }
+    }
+
+    if sub == "show" {
+        if tail.is_empty() {
+            return ToolResult { ok: false, output: "Usage: /cmd show <name>" }
+        }
+        let (name_raw, _rest) = split_first_token(tail)
+        let norm = normalize_command_name(name_raw)
+        if norm.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "/cmd show: invalid command name '${name_raw.trim()}'.",
+            }
+        }
+        if find_custom_command_at(file_path, norm) is .Some(_) {
+            return ToolResult { ok: true, output: render_custom_command_detail_at(file_path, norm) }
+        }
+        return ToolResult {
+            ok: false,
+            output: "/cmd show: custom command not found: /$norm",
+        }
+    }
+
+    if sub == "run" {
+        if tail.is_empty() {
+            return ToolResult { ok: false, output: "Usage: /cmd run <name> [args...]" }
+        }
+        let (name_raw, run_args) = split_first_token(tail)
+        let norm = normalize_command_name(name_raw)
+        if norm.is_empty() {
+            return ToolResult {
+                ok: false,
+                output: "/cmd run: invalid command name '${name_raw.trim()}'.",
+            }
+        }
+        if find_custom_command_at(file_path, norm) is .Some(cmd) {
+            return ToolResult {
+                ok: true,
+                output: expand_command_template(cmd.prompt, run_args),
+            }
+        }
+        return ToolResult {
+            ok: false,
+            output: "/cmd run: custom command not found: /$norm",
+        }
+    }
+
+    if sub == "help" {
+        return ToolResult { ok: true, output: cmd_usage_text() }
+    }
+
+    ToolResult {
+        ok: false,
+        output: "Unknown /cmd subcommand '$sub_raw'. ${cmd_usage_text()}",
+    }
+}
+
+pub fn run_cmd_command(rest: str) -> ToolResult needs { std.sys.Env, std.sys.Fs } {
+    run_cmd_command_at(rest, commands_file_path())
+}

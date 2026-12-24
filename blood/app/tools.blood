@@ -16,6 +16,10 @@ pub struct ToolResult {
     pub ok: bool
     pub output: str
     pub diff_preview: str = ""
+    pub switch_provider: str = ""
+    pub switch_base_url: str = ""
+    pub switch_model: str = ""
+    pub switch_api_key: Option<str> = .None
 }
 
 pub fn core_tool_names() -> Vec<str> {
@@ -39,6 +43,9 @@ pub fn core_tool_names() -> Vec<str> {
         "submit_completion",
         "memory",
         "blood_self",
+        "skill",
+        "runpod",
+        "custom_command",
     ]
 }
 
@@ -192,6 +199,27 @@ pub fn build_tools_json(for_anthropic: bool) -> str {
             "blood_self",
             "Self-hosting operations for RadSim Blood, which is written in Blood 0.0.19: status reports source/binary/toolchain paths, check runs blood check, test runs the Blood test suite, and build rebuilds the native RadSim Blood and bbb binaries.",
             "{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"check\",\"test\",\"build\"]}}",
+            "[\"action\"]",
+            for_anthropic,
+        ),
+        build_tool_schema_entry(
+            "skill",
+            "Learn and recall reusable procedures so repeated or similar tasks run faster. Actions: learn (store trigger + steps JSON; elapsed_ms optional), recall/find/apply (ranked matching skills), list, forget, stats. Successful tool procedures are auto-learned after turns; never put secrets in skills.",
+            "{\"action\":{\"type\":\"string\",\"enum\":[\"learn\",\"recall\",\"find\",\"apply\",\"list\",\"forget\",\"stats\"]},\"trigger\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"steps\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"elapsed_ms\":{\"type\":\"integer\"}}",
+            "[\"action\"]",
+            for_anthropic,
+        ),
+        build_tool_schema_entry(
+            "runpod",
+            "Connect RadSim Blood to RunPod GPUs and self-hosted local vLLM OpenAI-compatible endpoints. Actions: status, list, models, deploy (creates a BILLABLE RunPod GPU pod running vLLM; args model, gpu_id, cloud_type, name, wait_seconds), connect/use (existing pod_id or base_url, optional model), stop (explicit pod_id), terminate (explicit pod_id). deploy/connect verify the endpoint and automatically wire this RadSim instance to provider=runpod with the endpoint URL and model.",
+            "{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"list\",\"models\",\"deploy\",\"connect\",\"use\",\"stop\",\"terminate\"]},\"model\":{\"type\":\"string\"},\"gpu_id\":{\"type\":\"string\"},\"cloud_type\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"wait_seconds\":{\"type\":\"integer\"},\"pod_id\":{\"type\":\"string\"},\"base_url\":{\"type\":\"string\"}}",
+            "[\"action\"]",
+            for_anthropic,
+        ),
+        build_tool_schema_entry(
+            "custom_command",
+            "Create and manage custom slash commands the user can invoke as /<name>. Actions: create (name, description, prompt template supporting {{args}}/$$ARGUMENTS, overwrite), list, show, delete, run. Use this when the user asks you to make a command for something.",
+            "{\"action\":{\"type\":\"string\",\"enum\":[\"create\",\"list\",\"show\",\"delete\",\"run\"]},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"}}",
             "[\"action\"]",
             for_anthropic,
         ),
@@ -494,7 +522,7 @@ pub fn execute_tool(
     args_json: str,
     cfg: Config,
     mut state: ToolState,
-) -> ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) -> ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let cur = std.json.Cursor.new(args_json)
 
     if name == "read_file" {
@@ -963,6 +991,21 @@ pub fn execute_tool(
         let action = cur.str_or("action", "status") catch { std.json.Bad { .. } => "status" }
         let cwd = std.sys.Env.var("PWD") ?? "."
         return run_blood_self(action, cwd)
+    }
+
+    if name == "skill" {
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        return run_skill_tool(args_json, cwd)
+    }
+
+    if name == "runpod" {
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        return run_runpod_tool(args_json, cwd)
+    }
+
+    if name == "custom_command" {
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        return run_custom_command_tool(args_json, cwd)
     }
 
     ToolResult { ok: false, output: "Unknown tool: $name" }
