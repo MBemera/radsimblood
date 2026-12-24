@@ -6,6 +6,7 @@ pub struct AgentSession {
     pub session_id: str
     pub system_prompt: str
     pub messages: Vec<ChatMessage> = []
+    pub tools_json: str = ""
     pub tool_state: ToolState = ToolState {}
     pub total_input_tokens: u64 = 0
     pub total_output_tokens: u64 = 0
@@ -33,10 +34,10 @@ pub fn run_agent_turn(
             write_stdout("  $spin \x1b[2mthinking (${sess.cfg.model})...\x1b[0m\r")
         }
 
-        let resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages)
+        let resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages, sess.tools_json)
         sess.api_calls += 1
         if resp.error is .Some(_) && resp.stop_reason == "error" {
-            resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages)
+            resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages, sess.tools_json)
             sess.api_calls += 1
         }
 
@@ -202,7 +203,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     }
 
     if trimmed == "/banner" {
-        play_boot_banner(true, sess.cfg)
+        play_boot_banner(true)
         return true
     }
 
@@ -221,6 +222,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
                 default_base_url_for(prov)
             }
             sess.cfg.base_url = base_url
+            sess.tools_json = build_tools_json(sess.cfg.provider == .Claude)
             sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
             write_stdout("  \x1b[32m✓\x1b[0m Reloaded: ${sess.cfg.provider.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
         }
@@ -251,7 +253,7 @@ pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys
     if sess.cfg.quiet && !sess.cfg.banner {
         print_compact_header(sess.cfg)
     } else {
-        play_boot_banner(true, sess.cfg)
+        play_boot_banner(true)
     }
     write_stdout("  Type a prompt, or \x1b[36m/help\x1b[0m for commands, \x1b[36m/exit\x1b[0m to quit.\n\n")
 

@@ -137,6 +137,7 @@ test "secret reads are refused in print/non-tty mode even with --yes and skipped
         let secrets_file = std.path.join(root, "secrets.json")
         let pem_file = std.path.join(root, "server.pem")
         let ssh_cfg = std.path.join(ssh_dir, "config")
+        let ssh_link = std.path.join(root, "ssh_link")
         let normal_file = std.path.join(root, "notes.txt")
         let link_to_env = std.path.join(root, "innocent.txt")
 
@@ -146,6 +147,7 @@ test "secret reads are refused in print/non-tty mode even with --yes and skipped
         std.sys.write_text(ssh_cfg, "Host prod SUPER_SECRET_TOKEN\n")?
         std.sys.write_text(normal_file, "hello SUPER_SECRET_TOKEN\n")?
         std.sys.Fs.symlink(env_file, link_to_env)?
+        std.sys.Fs.symlink(ssh_dir, ssh_link)?
 
         let cfg = Config {
             provider: .OpenRouter,
@@ -213,6 +215,12 @@ test "secret reads are refused in print/non-tty mode even with --yes and skipped
         assert !r_sf.output.contains("secrets.json")
         assert !r_sf.output.contains("server.pem")
         assert !r_sf.output.contains(".ssh")
+
+        // 10. Searching a symlinked root that resolves inside .ssh still yields nothing
+        let r_ssh_root = execute_tool("glob_files", "{\"pattern\":\"**/*\",\"directory_path\":${json_quote(ssh_link)}}", cfg, mut state)
+        assert r_ssh_root.ok && !r_ssh_root.output.contains("config")
+        let r_ssh_root2 = execute_tool("search_files", "{\"pattern\":\"SUPER_SECRET_TOKEN\",\"directory_path\":${json_quote(ssh_link)}}", cfg, mut state)
+        assert r_ssh_root2.ok && !r_ssh_root2.output.contains("config")
     }
 }
 
@@ -452,6 +460,36 @@ test "glob matcher handles star, question, and doublestar" {
     assert glob_match("**/*.blood", "a/b/main.blood")
     assert glob_match("src/?oo.txt", "src/foo.txt")
     assert !glob_match("src/?oo.txt", "src/fooo.txt")
+    assert glob_match("src/**/main.fn", "src/main.fn")
+    assert glob_match("src/**/main.fn", "src/a/b/main.fn")
+    assert !glob_match("a?b", "a/b")
+    assert !glob_match("*.py", "main.pyc")
+    assert glob_match("**/**/**/main.blood", "a/b/c/main.blood")
+    assert !glob_match("**/**/**/main.blood", "a/b/c/other.blood")
+}
+
+test "print mode skips diff preview computation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_diff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg = Config {
+            provider: .OpenRouter,
+            model: DEFAULT_OPENROUTER_MODEL,
+            api_key: "",
+            base_url: "http://127.0.0.1:9999/v1",
+            auto_confirm: true,
+            print_mode: true,
+        }
+        let state = ToolState {}
+        let f = std.path.join(tmp.path(), "demo.txt")
+        let r_w = execute_tool("write_file", "{\"file_path\":${json_quote(f)},\"content\":\"alpha\\nbeta\\n\"}", cfg, mut state)
+        assert r_w.ok && r_w.diff_preview.is_empty()
+        let r_r = execute_tool("replace_in_file", "{\"file_path\":${json_quote(f)},\"old_string\":\"beta\",\"new_string\":\"BETA\"}", cfg, mut state)
+        assert r_r.ok && r_r.diff_preview.is_empty()
+        let r_m = execute_tool("multi_edit", "{\"file_path\":${json_quote(f)},\"edits\":[{\"old_string\":\"alpha\",\"new_string\":\"ALPHA\"}]}", cfg, mut state)
+        assert r_m.ok && r_m.diff_preview.is_empty()
+    }
 }
 
 test "file, edit, search, todo, and completion tools work end-to-end" {

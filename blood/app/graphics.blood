@@ -757,7 +757,7 @@ pub fn render_halfblock_banner_frame(_spec_phase: f32, _reveal: f32, _eye_glow: 
 }
 
 /// Play the Python-parity kinetic boot banner (radial ignition -> shutter -> specular sheen).
-pub fn play_boot_banner(animate: bool, _cfg: Config) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let truecolor = std.sys.Stdio.is_tty(1)
     let kitty_graphics = truecolor && supports_kitty_graphics()
     let run_animation = animate && truecolor

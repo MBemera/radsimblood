@@ -137,13 +137,6 @@ priv fn split_path_segments(path: str) -> Vec<str> {
     segs
 }
 
-priv fn path_basename(path: str) -> str {
-    let trimmed = strip_trailing_slashes(path)
-    let segs = split_path_segments(trimmed)
-    if segs.is_empty() { return "" }
-    segs[segs.len() - 1].clone()
-}
-
 priv fn resolve_existing_prefix(abs_path: str) -> str needs { std.sys.Fs } {
     let cur = strip_trailing_slashes(abs_path)
     let tail: Vec<str> = []
@@ -242,49 +235,72 @@ pub fn is_secret_dir_name(name: str) -> bool {
         || lower == ".kube" || lower == ".docker" || lower == ".gcloud"
 }
 
+/// Return true when a directory path (raw or canonical) contains a credential directory
+/// component such as `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, or `.gcloud`.
+pub fn path_has_secret_dir(path: str) -> bool {
+    if path.is_empty() { return false }
+    let norm = std.path.normalize(path)
+    let segs = split_path_segments(norm)
+    for seg in segs {
+        if is_secret_dir_name(seg) {
+            return true
+        }
+    }
+    false
+}
+
+/// Direct name test for SECRET_READ_FILE_GLOBS, avoiding 22 glob evaluations per candidate.
+priv fn is_secret_file_basename(base_lower: str) -> bool {
+    if base_lower.is_empty() { return false }
+    if base_lower == ".env"
+        || base_lower.starts_with(".env.")
+        || base_lower.ends_with(".env")
+        || base_lower == ".npmrc"
+        || base_lower == ".pypirc"
+        || base_lower == ".netrc"
+        || base_lower == ".git-credentials"
+        || base_lower == "credentials"
+        || base_lower == "credentials.json"
+        || base_lower == "secrets.json" {
+        return true
+    }
+    if base_lower.starts_with("id_rsa")
+        || base_lower.starts_with("id_dsa")
+        || base_lower.starts_with("id_ecdsa")
+        || base_lower.starts_with("id_ed25519") {
+        return true
+    }
+    if base_lower.ends_with(".pem")
+        || base_lower.ends_with(".key")
+        || base_lower.ends_with(".pfx")
+        || base_lower.ends_with(".p12")
+        || base_lower.ends_with(".keystore")
+        || base_lower.ends_with(".jks") {
+        return true
+    }
+    if base_lower.starts_with("service-account") && base_lower.ends_with(".json") {
+        return true
+    }
+    false
+}
+
 priv fn check_secret_candidate(candidate: str) -> SafetyVerdict {
     if candidate.is_empty() { return SafetyVerdict { allowed: true } }
     let norm = std.path.normalize(candidate)
-    let base = path_basename(norm)
+    let segs = split_path_segments(norm)
+    if segs.is_empty() { return SafetyVerdict { allowed: true } }
+    let base = segs[segs.len() - 1]
     let base_lower = to_ascii_lower(base)
 
     // Mirrors SECRET_READ_FILE_GLOBS in radsim/tools/validation.py
-    let file_globs: Vec<str> = [
-        ".env",
-        ".env.*",
-        "*.env",
-        "id_rsa*",
-        "id_dsa*",
-        "id_ecdsa*",
-        "id_ed25519*",
-        "*.pem",
-        "*.key",
-        "*.pfx",
-        "*.p12",
-        "*.keystore",
-        "*.jks",
-        ".npmrc",
-        ".pypirc",
-        ".netrc",
-        ".git-credentials",
-        "credentials",
-        "credentials.json",
-        "secrets.json",
-        "service-account*.json",
-    ]
-    if !base_lower.is_empty() {
-        for g in file_globs {
-            if glob_match(g, base_lower) {
-                return SafetyVerdict {
-                    allowed: false,
-                    reason: "secret file ($base)",
-                }
-            }
+    if is_secret_file_basename(base_lower) {
+        return SafetyVerdict {
+            allowed: false,
+            reason: "secret file ($base)",
         }
     }
 
     // Mirrors SECRET_READ_DIR_NAMES in radsim/tools/validation.py
-    let segs = split_path_segments(norm)
     for seg in segs {
         if is_secret_dir_name(seg) {
             return SafetyVerdict {
