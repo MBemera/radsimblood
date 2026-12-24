@@ -68,166 +68,11 @@ priv fn build_tool_schema_entry(name: str, desc: str, props_json: str, req_json:
 
 /// Build the JSON array of core tool schemas in either OpenAI or Anthropic format.
 pub fn build_tools_json(for_anthropic: bool) -> str {
-    let items: Vec<str> = [
-        build_tool_schema_entry(
-            "read_file",
-            "Read the contents of a file. Supports offset and limit for large files.",
-            "{\"file_path\":{\"type\":\"string\",\"description\":\"Path to the file to read\"},\"offset\":{\"type\":\"integer\",\"description\":\"Line number to start reading from (0-indexed)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of lines to read\"}}",
-            "[\"file_path\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "read_many_files",
-            "Read multiple files at once. More efficient than reading one at a time.",
-            "{\"file_paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"List of file paths to read (max 20)\"}}",
-            "[\"file_paths\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "write_file",
-            "Write content to a file. Creates parent directories if needed.",
-            "{\"file_path\":{\"type\":\"string\",\"description\":\"Path to the file to write\"},\"content\":{\"type\":\"string\",\"description\":\"Content to write to the file\"}}",
-            "[\"file_path\",\"content\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "replace_in_file",
-            "Replace text in a file. For single match only unless replace_all is true.",
-            "{\"file_path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}}",
-            "[\"file_path\",\"old_string\",\"new_string\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "multi_edit",
-            "Apply multiple search-and-replace edits to a single file atomically.",
-            "{\"file_path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}},\"required\":[\"old_string\",\"new_string\"]}}}",
-            "[\"file_path\",\"edits\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "list_directory",
-            "List contents of a directory with file types.",
-            "{\"directory_path\":{\"type\":\"string\"},\"recursive\":{\"type\":\"boolean\"},\"max_depth\":{\"type\":\"integer\"}}",
-            "[]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "create_directory",
-            "Create a directory and any parent directories.",
-            "{\"directory_path\":{\"type\":\"string\"}}",
-            "[\"directory_path\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "glob_files",
-            "Find files matching a glob pattern (like **/*.py, src/**/*.ts).",
-            "{\"pattern\":{\"type\":\"string\"},\"directory_path\":{\"type\":\"string\"}}",
-            "[\"pattern\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "grep_search",
-            "Search file contents with a regular expression. Returns file, line number, and content.",
-            "{\"pattern\":{\"type\":\"string\"},\"directory_path\":{\"type\":\"string\"},\"file_pattern\":{\"type\":\"string\"},\"ignore_case\":{\"type\":\"boolean\"},\"context_lines\":{\"type\":\"integer\"},\"output_mode\":{\"type\":\"string\",\"enum\":[\"content\",\"files_only\",\"count\"]}}",
-            "[\"pattern\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "search_files",
-            "Simple text search. Returns list of files containing the pattern.",
-            "{\"pattern\":{\"type\":\"string\"},\"directory_path\":{\"type\":\"string\"}}",
-            "[\"pattern\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "run_shell_command",
-            "Execute a shell command (sh on Unix).",
-            "{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"},\"working_dir\":{\"type\":\"string\"}}",
-            "[\"command\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "git_status",
-            "Get git repository status (current branch, changed files).",
-            "{\"working_dir\":{\"type\":\"string\"}}",
-            "[]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "git_diff",
-            "Get git diff (unstaged or staged changes).",
-            "{\"staged\":{\"type\":\"boolean\"},\"file_path\":{\"type\":\"string\"},\"working_dir\":{\"type\":\"string\"}}",
-            "[]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "git_log",
-            "Get git commit history.",
-            "{\"count\":{\"type\":\"integer\"},\"oneline\":{\"type\":\"boolean\"},\"working_dir\":{\"type\":\"string\"}}",
-            "[]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "todo_read",
-            "Read the current task tracking list.",
-            "{}",
-            "[]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "todo_write",
-            "Update the task tracking list with statuses (pending, in_progress, completed).",
-            "{\"todos\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"description\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}},\"required\":[\"description\"]}}}",
-            "[\"todos\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "submit_completion",
-            "Submit the final result of a completed task.",
-            "{\"summary\":{\"type\":\"string\"},\"artifacts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}",
-            "[\"summary\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "memory",
-            "Persistent local agent memory via Blood Brain Barrier. Actions: remember (semantic fact with contradiction/superseding), observe (episodic/working note), recall (hybrid BM25/fuzzy/graph search), history, forget, consolidate, stats. Never store API keys or secrets.",
-            "{\"action\":{\"type\":\"string\",\"enum\":[\"remember\",\"observe\",\"recall\",\"history\",\"forget\",\"consolidate\",\"stats\"]},\"content\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"predicate\":{\"type\":\"string\"},\"object\":{\"type\":\"string\"},\"entity_type\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"ttl_ms\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"token_budget\":{\"type\":\"integer\"},\"as_of\":{\"type\":\"integer\"},\"include_superseded\":{\"type\":\"boolean\"},\"user\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"}}",
-            "[\"action\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "blood_self",
-            "Self-hosting operations for RadSim Blood, which is written in Blood 0.0.19: status reports source/binary/toolchain paths, check runs blood check, test runs the Blood test suite, and build rebuilds the native RadSim Blood and bbb binaries.",
-            "{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"check\",\"test\",\"build\"]}}",
-            "[\"action\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "skill",
-            "Learn and recall reusable procedures so repeated or similar tasks run faster. Actions: learn (store trigger + steps JSON; elapsed_ms optional), recall/find/apply (ranked matching skills), list, forget, stats. Successful tool procedures are auto-learned after turns; never put secrets in skills.",
-            "{\"action\":{\"type\":\"string\",\"enum\":[\"learn\",\"recall\",\"find\",\"apply\",\"list\",\"forget\",\"stats\"]},\"trigger\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"steps\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"elapsed_ms\":{\"type\":\"integer\"}}",
-            "[\"action\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "runpod",
-            "Connect RadSim Blood to RunPod GPUs and self-hosted local vLLM OpenAI-compatible endpoints. Actions: status, list, models, deploy (creates a BILLABLE RunPod GPU pod running vLLM; args model, gpu_id, cloud_type, name, wait_seconds), connect/use (existing pod_id or base_url, optional model), stop (explicit pod_id), terminate (explicit pod_id). deploy/connect verify the endpoint and automatically wire this RadSim instance to provider=runpod with the endpoint URL and model.",
-            "{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"list\",\"models\",\"deploy\",\"connect\",\"use\",\"stop\",\"terminate\"]},\"model\":{\"type\":\"string\"},\"gpu_id\":{\"type\":\"string\"},\"cloud_type\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"wait_seconds\":{\"type\":\"integer\"},\"pod_id\":{\"type\":\"string\"},\"base_url\":{\"type\":\"string\"}}",
-            "[\"action\"]",
-            for_anthropic,
-        ),
-        build_tool_schema_entry(
-            "custom_command",
-            "Create and manage custom slash commands the user can invoke as /<name>. Actions: create (name, description, prompt template supporting {{args}}/$$ARGUMENTS, overwrite), list, show, delete, run. Use this when the user asks you to make a command for something.",
-            "{\"action\":{\"type\":\"string\",\"enum\":[\"create\",\"list\",\"show\",\"delete\",\"run\"]},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"}}",
-            "[\"action\"]",
-            for_anthropic,
-        ),
-    ]
-    let out = "["
-    out.push(std.text.join(items, ","))
-    out.push("]")
-    out
+    if for_anthropic {
+        TOOLS_JSON_ANTHROPIC.clone()
+    } else {
+        TOOLS_JSON_OPENAI.clone()
+    }
 }
 
 /// Glob pattern matcher supporting `*`, `?`, and `**`/`**/` without recursive backtracking.
@@ -791,6 +636,94 @@ pub fn execute_tool(
         let search_dir = expand_home(dir, home)
         let effective_pattern = if ignore_case { "(?i)$pattern" } else { pattern.clone() }
         let literal_pattern = !ignore_case && is_literal_regex_pattern(pattern)
+        // Fast path for literal patterns: no regex compile and no whole-file
+        // `lines()` allocation. Scan match offsets directly and only materialize
+        // matching lines. Context lines fall back to lines() for that file.
+        if literal_pattern && !pattern.is_empty() {
+            let files_lit: Vec<str> = []
+            walk_files_safe(search_dir, 10, home, mut files_lit)
+            files_lit.sort()
+            let out_lit: Vec<str> = []
+            let total_lit: u64 = 0
+            for rel in files_lit {
+                if mode == "content" && out_lit.len() >= 200 { break }
+                if !file_pat.is_empty() {
+                    let leaf = try {
+                        let slash = rel.find("/")?
+                        rel[slash + 1..].clone()
+                    } catch { NotFound { .. } => rel.clone() }
+                    if !glob_match(file_pat, rel) && !glob_match(file_pat, leaf) { continue }
+                }
+                let full = std.path.join(search_dir, rel)
+                let text = try { std.sys.Fs.read_text(full)? } catch {
+                    std.sys.IoError { .. } => continue,
+                    std.Malformed { .. } => continue,
+                }
+                if mode == "files_only" {
+                    if text.contains(pattern) {
+                        total_lit += 1
+                        out_lit.push(rel.clone())
+                    }
+                    continue
+                }
+                if mode == "content" && ctx > 0 {
+                    let lines = text.lines()
+                    let file_hits: u64 = 0
+                    for idx in 0..lines.len() {
+                        if out_lit.len() >= 200 { break }
+                        if lines[idx].contains(pattern) {
+                            file_hits += 1
+                            total_lit += 1
+                            let lo = if idx > ctx { idx - ctx } else { 0 }
+                            let hi = if idx + ctx + 1 < lines.len() { idx + ctx + 1 } else { lines.len() }
+                            for j in lo..hi {
+                                let sep = if j == idx { ":" } else { "-" }
+                                out_lit.push("$rel:${j + 1}$sep${lines[j]}")
+                            }
+                        }
+                    }
+                    continue
+                }
+                let file_hits: u64 = 0
+                let scan_pos: u64 = 0
+                let known_pos: u64 = 0
+                let known_line: u64 = 1
+                let line_start: u64 = 0
+                let last_hit_line: u64 = 0
+                while scan_pos < text.len() {
+                    if mode == "content" && out_lit.len() >= 200 { break }
+                    let found = try { text.find_from(pattern, scan_pos)? } catch {
+                        NotFound { .. } => break,
+                    }
+                    let k = known_pos
+                    while k < found {
+                        if text.byte(k) == '\n' {
+                            known_line += 1
+                            line_start = k + 1
+                        }
+                        k += 1
+                    }
+                    known_pos = found
+                    scan_pos = found + pattern.len()
+                    if known_line == last_hit_line { continue }
+                    last_hit_line = known_line
+                    file_hits += 1
+                    total_lit += 1
+                    if mode == "content" {
+                        let le = found
+                        while le < text.len() && text.byte(le) != '\n' { le += 1 }
+                        out_lit.push("$rel:${known_line}:${text[line_start..le]}")
+                    }
+                }
+                if file_hits > 0 && mode == "count" {
+                    out_lit.push("$rel: $file_hits")
+                }
+            }
+            if total_lit == 0 {
+                return ToolResult { ok: true, output: "(no matches for '$pattern')" }
+            }
+            return ToolResult { ok: true, output: std.text.join(out_lit, "\n") }
+        }
         let re = try {
             regex.Matcher.compile(
                 effective_pattern,

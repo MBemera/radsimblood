@@ -15,6 +15,22 @@ pub struct AgentSession {
     pub last_turn_output_tokens: u64 = 0
     pub last_turn_ms: u64 = 0
     pub last_tokens_per_sec: f32 = 0.0
+    pub memory_cache_query: str = ""
+    pub memory_cache_ctx: str = ""
+}
+
+/// Session-cached BBB recall: checks the cache first, otherwise spawns bbb once
+/// and remembers the result. Invalidated after memory tool writes.
+priv fn recall_memory_cached(mut sess: AgentSession, query: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let q = query.trim()
+    if q.is_empty() { return "" }
+    if !sess.memory_cache_query.is_empty() && sess.memory_cache_query == q {
+        return sess.memory_cache_ctx.clone()
+    }
+    let ctx = auto_memory_context(q.clone())
+    sess.memory_cache_query = q.clone()
+    sess.memory_cache_ctx = ctx.clone()
+    ctx
 }
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
@@ -68,10 +84,19 @@ pub fn run_agent_turn(
     sess.last_turn_output_tokens = 0
     sess.last_turn_ms = 0
     sess.last_tokens_per_sec = 0.0
+    if !print_mode {
+        start_turn_chrome(sess.cfg.provider.as_str(), sess.cfg.model)
+        if !sess.cfg.quiet {
+            // Custom RadSim display font header: agent voice is visually distinct
+            // from the plain system font the user types in chat.
+            write_stdout("${render_agent_header(sess.cfg.provider.as_str(), sess.cfg.model, truecolor_enabled())}\n")
+        }
+    }
 
     // Automatic BBB recall at turn start and before tool calls; pending recalls
     // are injected into the next model request. Failures never block the turn.
-    let turn_memory_ctx = auto_memory_context(user_input.clone())
+    let turn_memory_ctx = recall_memory_cached(mut sess, user_input.clone())
+    let skill_ctx = render_skill_context(user_input.clone(), 3)
     let pending_memory_ctx = ""
 
     let step: u64 = 0
@@ -81,11 +106,10 @@ pub fn run_agent_turn(
             write_stdout("  $spin \x1b[2mthinking (${sess.cfg.model})...\x1b[0m\r")
         }
 
-        let skill_ctx = render_skill_context(user_input.clone(), 3)
         let eff_sys = sess.system_prompt.clone()
         if !skill_ctx.is_empty() {
             eff_sys.push("\n\n")
-            eff_sys.push(skill_ctx)
+            eff_sys.push(skill_ctx.clone())
         }
         if !turn_memory_ctx.is_empty() {
             eff_sys.push("\n\n")
@@ -116,6 +140,9 @@ pub fn run_agent_turn(
 
         if resp.error is .Some(err_msg) {
             std.sys.Stdio.eprintln("radsim-blood error: $err_msg")
+            if !print_mode {
+                finish_turn_chrome(sess.cfg.provider.as_str(), sess.cfg.model, false, (std.sys.Clock.now() - turn_start_ns) / 1_000_000, false)
+            }
             return false
         }
 
@@ -153,12 +180,16 @@ pub fn run_agent_turn(
             if !learned.is_empty() && !print_mode && !sess.cfg.quiet && sess.cfg.verbose {
                 write_stdout("  \x1b[2mlearned skill: $learned\x1b[0m\n")
             }
+            if !print_mode {
+                finish_turn_chrome(sess.cfg.provider.as_str(), sess.cfg.model, true, elapsed_ms, !sess.cfg.quiet)
+            }
             return true
         }
 
-        // Always check BBB immediately before executing tool calls. Recalled
-        // memories are queued for injection into the next model request.
-        let pretool_ctx = auto_memory_context_for_tools(user_input.clone(), resp.tool_calls.clone())
+        // Always check BBB memory before executing tool calls. This reuses the
+        // fresh per-turn recall cached from bbb (and refreshes after memory writes)
+        // so multiple tool rounds do not respawn bbb redundantly.
+        let pretool_ctx = recall_memory_cached(mut sess, user_input.clone())
         if !pretool_ctx.is_empty() {
             pending_memory_ctx = pretool_ctx
         }
@@ -169,8 +200,12 @@ pub fn run_agent_turn(
         }
 
         // Execute each requested tool call and append tool result message
+        let tool_total = resp.tool_calls.len()
+        let tool_done: u64 = 0
         for tc in resp.tool_calls {
+            tool_done += 1
             if !print_mode {
+                tool_chrome(sess.cfg.provider.as_str(), sess.cfg.model, tool_done, tool_total)
                 write_stdout("  \x1b[38;2;225;29;72m▸\x1b[0m \x1b[1m${tc.name}\x1b[0m")
                 if sess.cfg.verbose {
                     write_stdout(" \x1b[2m${tc.arguments}\x1b[0m")
@@ -203,6 +238,12 @@ pub fn run_agent_turn(
                 write_stdout("  \x1b[38;2;255;90;60m↻\x1b[0m Now using ${sess.cfg.provider.as_str()} / ${sess.cfg.model} at ${sess.cfg.base_url}\n")
             }
 
+            if tc.name == "memory" {
+                // Memory writes invalidate the cached recall so the next step refreshes from bbb.
+                sess.memory_cache_query = ""
+                sess.memory_cache_ctx = ""
+            }
+
             sess.messages.push(ChatMessage {
                 role: "tool",
                 content: res.output,
@@ -214,6 +255,9 @@ pub fn run_agent_turn(
     }
 
     std.sys.Stdio.eprintln("radsim-blood: reached max turns (${sess.cfg.max_turns})")
+    if !print_mode {
+        finish_turn_chrome(sess.cfg.provider.as_str(), sess.cfg.model, false, (std.sys.Clock.now() - turn_start_ns) / 1_000_000, false)
+    }
     false
 }
 
@@ -223,7 +267,7 @@ priv fn persist_model_selection(provider: Provider, model: str) needs { std.sys.
 
 /// Resolve an OpenRouter model query (full ID, substring, or name) against the
 /// cached/live OpenRouter catalog; falls back to the typed value.
-priv fn resolve_openrouter_choice(query: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn resolve_openrouter_choice(query: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
     let typed = query.trim()
     let base = resolve_base_url_for_provider(.OpenRouter)
     let key = resolve_api_key_for_provider(.OpenRouter)
@@ -251,7 +295,7 @@ priv fn parse_provider_name(raw: str) -> Option<Provider> {
     .None
 }
 
-priv fn choose_model_for_provider(provider: Provider) -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn choose_model_for_provider(provider: Provider) -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
     if provider == .OpenRouter {
         let base = resolve_base_url_for_provider(.OpenRouter)
         let key = resolve_api_key_for_provider(.OpenRouter)
@@ -596,7 +640,7 @@ pub fn render_slash_help_at(topic: str, commands_file: str) -> str needs { std.s
 }
 
 /// Handle interactive slash commands. Returns `false` to exit the REPL.
-pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client } {
     let trimmed = line.trim()
     let (cmd_raw, rest) = split_slash_token(trimmed)
     let cmd = to_ascii_lower(cmd_raw)
@@ -614,6 +658,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
                 write_stdout("  \x1b[2mSaved session to $p\x1b[0m\n")
             }
         }
+        restore_chrome()
         write_stdout("  Goodbye.\n")
         return false
     }
@@ -658,6 +703,9 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
                 write_stdout("  \x1b[32m✓\x1b[0m ${format_openrouter_models_count(live.clone())}")
                 write_stdout("  Cached at ${openrouter_models_cache_path()}\n")
                 write_stdout(format_openrouter_models_list(live, filter, 20))
+                if ux_enabled() {
+                    write_stdout("  ${hyperlink("https://openrouter.ai/models", "Browse OpenRouter models")}\n")
+                }
             }
             return true
         }
@@ -1381,26 +1429,16 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             write_stdout("  No assistant response to copy yet.\n")
             return true
         }
-        try { std.sys.Fs.make_dir_all("/tmp/opencode")? } catch { std.sys.IoError { .. } => () }
-        let clip_path = "/tmp/opencode/radsim-clip.txt"
-        let wrote = try {
-            std.sys.write_text(clip_path, text)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !wrote {
-            write_stdout("  Failed to prepare clipboard file at $clip_path\n")
-            return true
-        }
-        let script = "if command -v wl-copy >/dev/null 2>&1; then wl-copy < /tmp/opencode/radsim-clip.txt; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard < /tmp/opencode/radsim-clip.txt; elif command -v pbcopy >/dev/null 2>&1; then pbcopy < /tmp/opencode/radsim-clip.txt; else echo NO_CLIPBOARD; fi"
-        let res = run_cmd_capture("/bin/sh", ["-c", script], sess.cwd, 15)
-        if res.output.contains("NO_CLIPBOARD") {
-            write_stdout("  Clipboard tool unavailable (wl-copy, xclip, or pbcopy not found); response saved to $clip_path.\n")
-        } else if res.output.trim() == "" {
-            write_stdout("  Copied last response to clipboard.\n")
+        let copied = copy_text_to_clipboard(text)
+        if copied is .Some(method) {
+            if method == "osc52" {
+                write_stdout("  \x1b[32m✓\x1b[0m Copied last response to clipboard (OSC 52).\n")
+            } else {
+                write_stdout("  \x1b[32m✓\x1b[0m Copied last response to clipboard.\n")
+            }
         } else {
-            write_stdout("  Copied last response to clipboard.\n")
+            write_stdout("  Clipboard unavailable (no OSC 52-capable terminal and no wl-copy/xclip/pbcopy). \n")
+            write_stdout("  Hints: tmux needs `set -g set-clipboard on` / `allow-passthrough on`; iTerm2 needs clipboard access enabled.\n")
         }
         return true
     }
@@ -1447,6 +1485,7 @@ pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys
         // settled banner on pipes/non-TTY output. --banner or /banner replays it.
         play_boot_banner(true)
     }
+    idle_chrome(sess.cfg.provider.as_str(), sess.cfg.model)
     write_stdout("  Type a prompt, or \x1b[38;2;225;29;72m/help\x1b[0m for commands, \x1b[38;2;225;29;72m/exit\x1b[0m to quit.\n\n")
 
     loop (running: bool = true) {
@@ -1478,10 +1517,14 @@ pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys
                 continue(true)
             }
             let keep = handle_slash_command(mut sess, trimmed)
+            if keep {
+                idle_chrome(sess.cfg.provider.as_str(), sess.cfg.model)
+            }
             continue(keep)
         }
         let _ok = run_agent_turn(mut sess, trimmed, false)
         write_stdout("\n")
         continue(true)
     }
+    restore_chrome()
 }

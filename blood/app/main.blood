@@ -138,8 +138,10 @@ pub fn main() -> u8 {
             }
         }
 
-        // Check API key when contacting a non-local HTTPS endpoint
-        if cfg.api_key.is_empty() && cfg.base_url.starts_with("https://") {
+        // Check API key when contacting a non-local cloud HTTPS endpoint. Self-hosted
+        // RunPod pod proxies are HTTPS but serve vLLM without cloud API auth.
+        let self_hosted = cfg.provider == .RunPod && is_self_hosted_inference_url(cfg.base_url)
+        if cfg.api_key.is_empty() && cfg.base_url.starts_with("https://") && !self_hosted {
             let env_name = provider_env_var(cfg.provider)
             std.sys.Stdio.eprintln("radsim-blood: missing API key for ${cfg.provider.as_str()}. Set RADSIM_API_KEY or $env_name, pass --api-key, or add it to ~/.radsim/.env.")
             return 1

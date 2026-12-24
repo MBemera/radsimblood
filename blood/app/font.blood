@@ -1,0 +1,519 @@
+namespace radsim_blood
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Radsim Blood — native custom-font renderer
+//
+// A self-contained 5x8 angular display face drawn from the Sanguine Blood
+// Wraith theme (crimson #e11d48, ember #ff5a3c, plasma #fff1f2): chamfered
+// "faceted" stroke corners, droplet dots (i, j, period, colon, semicolon),
+// fangs and drip descenders. GLYPHS mirrors design/fonts/build_font.py and
+// the installable RadsimBlood.ttf/.woff2/.bdf/.psf. No terminal font
+// installation is needed: render_agent_header / render_agent_badge /
+// render_compact_wordmark draw it with Unicode braille and block cells,
+// visually separating the agent voice from the user's own prompt.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const FONT_ANSI_RESET: str = "\x1b[0m"
+const FONT_FIRST: u64 = 32
+const FONT_LAST: u64 = 126
+const FONT_FALLBACK_INDEX: u64 = 31  // '?'
+const FONT_SPACE_INDEX: u64 = 0
+
+// Each glyph: 8 rows of 5 pixels ('.' off, '#' on), rows separated by '/'.
+// Rows 0..6 sit above the baseline (cap height 7, x-height 5), row 7 hangs
+// below it for descenders (g j p q y , ; and the Q tail).
+// GLYPHS_BEGIN
+const GLYPHS: [str; 95] = [
+    "...../...../...../...../...../...../...../.....", // 32 'space'
+    "..#../..#../..#../..#../..#../...../..#../.....", // 33 '!'
+    ".#.#./.#.#./.#.#./...../...../...../...../.....", // 34 '"'
+    ".#.#./.#.#./#####/.#.#./#####/.#.#./.#.#./.....", // 35 '#'
+    "..#../.####/#.#../.###./..#.#/####./..#../.....", // 36 '$'
+    "##..#/##.#./...#./..#../.#.../.#.##/#..##/.....", // 37 '%'
+    ".##../#..#./#..#./.##../#.#.#/#..#./.##.#/.....", // 38 '&'
+    "..#../..#../..#../...../...../...../...../.....", // 39 "'"
+    "...#./..#../.#.../.#.../.#.../..#../...#./.....", // 40 '('
+    ".#.../..#../...#./...#./...#./..#../.#.../.....", // 41 ')'
+    "...../..#../#.#.#/.###./#.#.#/..#../...../.....", // 42 '*'
+    "...../..#../..#../#####/..#../..#../...../.....", // 43 '+'
+    "...../...../...../...../...../...../..#../.#...", // 44 ','
+    "...../...../...../#####/...../...../...../.....", // 45 '-'
+    "...../...../...../...../...../..#../.###./.....", // 46 '.'
+    "....#/....#/...#./..#../.#.../#..../#..../.....", // 47 '/'
+    ".###./#...#/#..##/#.#.#/##..#/#...#/.###./.....", // 48 '0'
+    "..#../.##../..#../..#../..#../..#../.###./.....", // 49 '1'
+    ".###./#...#/....#/...#./..#../.#.../#####/.....", // 50 '2'
+    ".###./#...#/....#/..##./....#/#...#/.###./.....", // 51 '3'
+    "...#./..##./.#.#./#..#./#####/...#./...#./.....", // 52 '4'
+    "#####/#..../####./....#/....#/#...#/.###./.....", // 53 '5'
+    ".###./#..../#..../####./#...#/#...#/.###./.....", // 54 '6'
+    "#####/....#/...#./..#../.#.../.#.../.#.../.....", // 55 '7'
+    ".###./#...#/#...#/.###./#...#/#...#/.###./.....", // 56 '8'
+    ".###./#...#/#...#/.####/....#/....#/.###./.....", // 57 '9'
+    "...../...../..#../.###./...../..#../.###./.....", // 58 ':'
+    "...../...../..#../.###./...../...../..#../.#...", // 59 ';'
+    "...#./..#../.#.../#..../.#.../..#../...#./.....", // 60 '<'
+    "...../...../#####/...../#####/...../...../.....", // 61 '='
+    ".#.../..#../...#./....#/...#./..#../.#.../.....", // 62 '>'
+    ".###./#...#/....#/...#./..#../...../..#../.....", // 63 '?'
+    ".###./#...#/#.###/#.#.#/#.###/#..../.###./.....", // 64 '@'
+    "..#../.#.#./#...#/#####/#...#/#...#/#...#/.....", // 65 'A'
+    "####./#...#/#...#/####./#...#/#...#/####./.....", // 66 'B'
+    ".###./#...#/#..../#..../#..../#...#/.###./.....", // 67 'C'
+    "####./#...#/#...#/#...#/#...#/#...#/####./.....", // 68 'D'
+    "#####/#..../#..../####./#..../#..../#####/.....", // 69 'E'
+    "#####/#..../#..../####./#..../#..../#..../.....", // 70 'F'
+    ".###./#...#/#..../#.###/#...#/#...#/.###./.....", // 71 'G'
+    "#...#/#...#/#...#/#####/#...#/#...#/#...#/.....", // 72 'H'
+    ".###./..#../..#../..#../..#../..#../.###./.....", // 73 'I'
+    "..###/...#./...#./...#./...#./#..#./.##../.....", // 74 'J'
+    "#...#/#..#./#.#../##.../#.#../#..#./#...#/.....", // 75 'K'
+    "#..../#..../#..../#..../#..../#..../#####/.....", // 76 'L'
+    "#...#/##.##/#.#.#/#.#.#/#...#/#...#/#...#/.....", // 77 'M'
+    "#...#/##..#/#.#.#/#.#.#/#..##/#...#/#...#/.....", // 78 'N'
+    ".###./#...#/#...#/#...#/#...#/#...#/.###./.....", // 79 'O'
+    "####./#...#/#...#/####./#..../#..../#..../.....", // 80 'P'
+    ".###./#...#/#...#/#...#/#.#.#/#..#./.##.#/....#", // 81 'Q'
+    "####./#...#/#...#/####./#.#../#..#./#...#/.....", // 82 'R'
+    ".####/#..../#..../.###./....#/....#/####./.....", // 83 'S'
+    "#####/..#../..#../..#../..#../..#../..#../.....", // 84 'T'
+    "#...#/#...#/#...#/#...#/#...#/#...#/.###./.....", // 85 'U'
+    "#...#/#...#/#...#/#...#/#...#/.#.#./..#../.....", // 86 'V'
+    "#...#/#...#/#...#/#.#.#/#.#.#/##.##/#...#/.....", // 87 'W'
+    "#...#/#...#/.#.#./..#../.#.#./#...#/#...#/.....", // 88 'X'
+    "#...#/#...#/.#.#./..#../..#../..#../..#../.....", // 89 'Y'
+    "#####/....#/...#./..#../.#.../#..../#####/.....", // 90 'Z'
+    ".###./.#.../.#.../.#.../.#.../.#.../.###./.....", // 91 '['
+    "#..../#..../.#.../..#../...#./....#/....#/.....", // 92 '\\'
+    ".###./...#./...#./...#./...#./...#./.###./.....", // 93 ']'
+    "..#../.#.#./#...#/...../...../...../...../.....", // 94 '^'
+    "...../...../...../...../...../...../...../#####", // 95 '_'
+    ".#.../..#../...../...../...../...../...../.....", // 96 '`'
+    "...../...../.###./....#/.####/#...#/.####/.....", // 97 'a'
+    "#..../#..../####./#...#/#...#/#...#/####./.....", // 98 'b'
+    "...../...../.###./#..../#..../#..../.###./.....", // 99 'c'
+    "....#/....#/.####/#...#/#...#/#...#/.####/.....", // 100 'd'
+    "...../...../.###./#...#/#####/#..../.###./.....", // 101 'e'
+    "..##./.#.../###../.#.../.#.../.#.../.#.../.....", // 102 'f'
+    "...../...../.####/#...#/#...#/.####/....#/.###.", // 103 'g'
+    "#..../#..../####./#...#/#...#/#...#/#...#/.....", // 104 'h'
+    "..#../...../.##../..#../..#../..#../.###./.....", // 105 'i'
+    "...#./...../...#./...#./...#./...#./#..#./.##..", // 106 'j'
+    "#..../#..../#..#./#.#../##.../#.#../#..#./.....", // 107 'k'
+    ".##../..#../..#../..#../..#../..#../.###./.....", // 108 'l'
+    "...../...../#####/#.#.#/#.#.#/#.#.#/#.#.#/.....", // 109 'm'
+    "...../...../####./#...#/#...#/#...#/#...#/.....", // 110 'n'
+    "...../...../.###./#...#/#...#/#...#/.###./.....", // 111 'o'
+    "...../...../####./#...#/#...#/####./#..../#....", // 112 'p'
+    "...../...../.####/#...#/#...#/.####/....#/....#", // 113 'q'
+    "...../...../#.##./##.../#..../#..../#..../.....", // 114 'r'
+    "...../...../.####/#..../.###./....#/####./.....", // 115 's'
+    "...../.#.../###../.#.../.#.../.#..#/..##./.....", // 116 't'
+    "...../...../#...#/#...#/#...#/#...#/.####/.....", // 117 'u'
+    "...../...../#...#/#...#/#...#/.#.#./..#../.....", // 118 'v'
+    "...../...../#...#/#...#/#.#.#/#.#.#/.#.#./.....", // 119 'w'
+    "...../...../#...#/.#.#./..#../.#.#./#...#/.....", // 120 'x'
+    "...../...../#...#/#...#/#...#/.####/....#/.###.", // 121 'y'
+    "...../...../#####/...#./..#../.#.../#####/.....", // 122 'z'
+    "...##/..#../..#../.#.../..#../..#../...##/.....", // 123 '{'
+    "..#../..#../..#../..#../..#../..#../..#../.....", // 124 '|'
+    "##.../..#../..#../...#./..#../..#../##.../.....", // 125 '}'
+    "...../...../.##.#/#.##./...../...../...../.....", // 126 '~'
+]
+// GLYPHS_END
+
+@derive(Copy, Eq)
+priv struct Ink {
+    r: u8
+    g: u8
+    b: u8
+}
+
+priv fn ink_crimson() -> Ink { Ink { r: 225, g: 29, b: 72 } }
+priv fn ink_ember() -> Ink { Ink { r: 255, g: 90, b: 60 } }
+priv fn ink_plasma() -> Ink { Ink { r: 255, g: 241, b: 242 } }
+priv fn ink_rose() -> Ink { Ink { r: 253, g: 164, b: 175 } }
+
+priv fn ink_lerp(a: Ink, b: Ink, t: f64) -> Ink {
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let dr = b.r.to_f64() - a.r.to_f64()
+    let dg = b.g.to_f64() - a.g.to_f64()
+    let db = b.b.to_f64() - a.b.to_f64()
+    Ink {
+        r: (a.r.to_f64() + dr * tc + 0.5).to_u8(),
+        g: (a.g.to_f64() + dg * tc + 0.5).to_u8(),
+        b: (a.b.to_f64() + db * tc + 0.5).to_u8(),
+    }
+}
+
+priv fn ink_fg(c: Ink) -> str {
+    "\x1b[38;2;${c.r};${c.g};${c.b}m"
+}
+
+priv fn ink_text(text: str, truecolor: bool, ink: Ink) -> str {
+    if truecolor {
+        let fg = ink_fg(ink)
+        "$fg$text$FONT_ANSI_RESET"
+    } else {
+        text.clone()
+    }
+}
+
+// ── Glyph helpers ─────────────────────────────────────────────────────────
+
+priv fn glyph_index_cp(cp: u64) -> u64 {
+    if cp >= FONT_FIRST && cp <= FONT_LAST {
+        cp - FONT_FIRST
+    } else if cp == 9 {
+        FONT_SPACE_INDEX  // tab renders as a blank glyph cell
+    } else {
+        FONT_FALLBACK_INDEX
+    }
+}
+
+/// True when `ch` is a single-byte printable ASCII character drawn by the font.
+pub fn font_supports_char(ch: str) -> bool {
+    if ch.len() != 1 {
+        return false
+    }
+    let b = ch.byte(0)
+    b >= 32 && b <= 126
+}
+
+/// One 5-pixel row of a glyph as "." / "#" text. Unknown chars fall back to '?'.
+pub fn glyph_row(ch: str, row: u64) -> str {
+    if row >= 8 {
+        return "....."
+    }
+    let cp: u64 = if ch.len() == 1 { ch.byte(0).to_u64() } else { 63 }
+    let g = GLYPHS[glyph_index_cp(cp)]
+    let start = row * 6
+    g[start..start + 5].clone()
+}
+
+// ── Low-level row builders ────────────────────────────────────────────────
+
+priv fn trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+/// Render one half (4 pixel rows) of a text line as Unicode braille.
+/// Every glyph is 5 pixels wide -> 3 braille cells; a line is 2 rows tall.
+/// U+2800..U+28FF encode as E2 A0|(bits>>6) 80|(bits&0x3F) in UTF-8.
+priv fn braille_row(text: str, half: u64, truecolor: bool, c0: Ink, c1: Ink) -> str {
+    let total: u64 = 0
+    for c in text.chars() {
+        total = total + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() * 8 + 32)
+    let base_row = half * 4
+    let i: u64 = 0
+    for c in text.chars() {
+        let g = GLYPHS[glyph_index_cp(c.to_u64())]
+        if truecolor {
+            let t = if total > 1 { i.to_f64() / (total - 1).to_f64() } else { 0.5 }
+            out.push_str(ink_fg(ink_lerp(c0, c1, t)))
+        }
+        for cell in 0..3u64 {
+            let bits: u64 = 0
+            for dr in 0..4u64 {
+                let row_off = (base_row + dr) * 6
+                let col = cell * 2
+                let left_on = g.byte(row_off + col) == '#'
+                let right_on = col + 1 < 5 && g.byte(row_off + col + 1) == '#'
+                let left_bit: u64 = if dr == 0 {
+                    0x01
+                } else if dr == 1 {
+                    0x02
+                } else if dr == 2 {
+                    0x04
+                } else {
+                    0x40
+                }
+                let right_bit: u64 = if dr == 0 {
+                    0x08
+                } else if dr == 1 {
+                    0x10
+                } else if dr == 2 {
+                    0x20
+                } else {
+                    0x80
+                }
+                if left_on {
+                    bits = bits | left_bit
+                }
+                if right_on {
+                    bits = bits | right_bit
+                }
+            }
+            out.push_byte(0xE2)
+            out.push_byte((0xA0 | ((bits >> 6) & 0x03)).to_u8())
+            out.push_byte((0x80 | (bits & 0x3F)).to_u8())
+        }
+        if truecolor {
+            out.push_str(FONT_ANSI_RESET)
+        }
+        i = i + 1
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// One 5-pixel solid-block row of a line (plain, glyphs separated by a space).
+priv fn block_row_plain(line: str, row: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() * 6 + 8)
+    let first = true
+    for c in line.chars() {
+        if !first {
+            out.push_str(" ")
+        }
+        first = false
+        let g = GLYPHS[glyph_index_cp(c.to_u64())]
+        let off = row * 6
+        for col in 0..5u64 {
+            if g.byte(off + col) == '#' {
+                out.push_str("█")
+            } else {
+                out.push_str(" ")
+            }
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    trim_end_spaces(s)
+}
+
+/// One solid-block row with a horizontal per-glyph gradient when truecolor.
+priv fn block_row_gradient(text: str, row: u64, truecolor: bool, c0: Ink, c1: Ink) -> str {
+    let total: u64 = 0
+    for c in text.chars() {
+        total = total + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() * 32 + 32)
+    let i: u64 = 0
+    for c in text.chars() {
+        let g = GLYPHS[glyph_index_cp(c.to_u64())]
+        let off = row * 6
+        if truecolor {
+            let t = if total > 1 { i.to_f64() / (total - 1).to_f64() } else { 0.5 }
+            out.push_str(ink_fg(ink_lerp(c0, c1, t)))
+        }
+        for col in 0..5u64 {
+            if g.byte(off + col) == '#' {
+                out.push_str("█")
+            } else {
+                out.push_str(" ")
+            }
+        }
+        if truecolor {
+            out.push_str(FONT_ANSI_RESET)
+        }
+        i = i + 1
+        if i < total {
+            out.push_str(" ")
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// ── Public font renderers ─────────────────────────────────────────────────
+
+/// Render text in the compact 2-row braille form of the Radsim Blood font.
+/// Each glyph is 3 braille cells wide (5 pixels at 2 dots/cell). Supports
+/// multi-line input via '\n' (each line becomes 2 braille rows). Plain text.
+pub fn render_font_text(text: str) -> str {
+    let lines = text.lines()
+    if lines.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() * 8 + 32)
+    let first = true
+    for line in lines {
+        let top = braille_row(line, 0, false, ink_crimson(), ink_ember())
+        let bot = braille_row(line, 1, false, ink_crimson(), ink_ember())
+        if !first {
+            out.push_str("\n")
+        }
+        out.push_str(top)
+        out.push_str("\n")
+        out.push_str(bot)
+        first = false
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Render text in the solid-block (█) form of the Radsim Blood font: 8 rows
+/// tall, each glyph 5 columns wide with a one-column gap. Best for short
+/// badges and wordmarks. Supports multi-line input via '\n'. Plain text.
+pub fn render_font_text_block(text: str) -> str {
+    let lines = text.lines()
+    if lines.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() * 48 + 64)
+    let first = true
+    for line in lines {
+        for row in 0..8u64 {
+            if !first {
+                out.push_str("\n")
+            }
+            first = false
+            out.push_str(block_row_plain(line, row))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Compact 4-row half-block "RADSIM" wordmark for tight headers. Uses ▀ ▄ █
+/// over two pixel rows per line; crimson→ember gradient when truecolor.
+pub fn render_compact_wordmark(truecolor: bool) -> str {
+    let word = "RADSIM"
+    let total: u64 = 6
+    let out = std.bytes.Bytes.with_capacity(2048)
+    for pair in 0..4u64 {
+        let row = std.bytes.Bytes.with_capacity(512)
+        let top_off = (pair * 2) * 6
+        let bot_off = (pair * 2 + 1) * 6
+        let i: u64 = 0
+        for c in word.chars() {
+            let g = GLYPHS[glyph_index_cp(c.to_u64())]
+            if truecolor {
+                let t = i.to_f64() / (total - 1).to_f64()
+                row.push_str(ink_fg(ink_lerp(ink_crimson(), ink_ember(), t)))
+            }
+            for col in 0..5u64 {
+                let top_on = g.byte(top_off + col) == '#'
+                let bot_on = g.byte(bot_off + col) == '#'
+                if top_on && bot_on {
+                    row.push_str("█")
+                } else if top_on {
+                    row.push_str("▀")
+                } else if bot_on {
+                    row.push_str("▄")
+                } else {
+                    row.push_str(" ")
+                }
+            }
+            if truecolor {
+                row.push_str(FONT_ANSI_RESET)
+            }
+            i = i + 1
+            if i < total {
+                row.push_str(" ")
+            }
+        }
+        let line = row.to_str() catch { std.Malformed { .. } => "" }
+        if pair > 0 {
+            out.push_str("\n")
+        }
+        out.push_str(trim_end_spaces(line))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Full "RADSIM" badge: 8-row solid-block wordmark, then a braille "BLOOD"
+/// tagline with "❯ sanguine agent". Truecolor: crimson→ember wordmark,
+/// ember→plasma tagline, plasma sign-off; plain output has no ANSI codes.
+/// Returns 10 lines joined by '\n' (no trailing newline).
+pub fn render_agent_badge(truecolor: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192)
+    for row in 0..8u64 {
+        let line = block_row_gradient("RADSIM", row, truecolor, ink_crimson(), ink_ember())
+        out.push_str(trim_end_spaces(line))
+        out.push_str("\n")
+    }
+    let btop = braille_row("BLOOD", 0, truecolor, ink_ember(), ink_plasma())
+    let bbot = braille_row("BLOOD", 1, truecolor, ink_ember(), ink_plasma())
+    out.push_str("  ")
+    out.push_str(btop)
+    out.push_str("  ")
+    out.push_str(ink_text("❯", truecolor, ink_ember()))
+    out.push_str(" ")
+    out.push_str(ink_text("sanguine agent", truecolor, ink_plasma()))
+    out.push_str("\n  ")
+    out.push_str(bbot)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Two-row agent header: custom-font braille "RADSIM" wordmark followed by
+/// `provider/model` and the "❯ sanguine agent" sign-off. Designed as a prefix
+/// above agent replies so the agent voice reads in a different typeface from
+/// the user's prompt. Provider/model are sanitized to printable ASCII and
+/// capped at 56 columns. Truecolor: crimson→ember wordmark, plasma/ember tag,
+/// rose sign-off; plain output has no ANSI codes.
+pub fn render_agent_header(provider: str, model: str, truecolor: bool) -> str {
+    let tag = format_agent_tag(provider, model)
+    let top = braille_row("RADSIM", 0, truecolor, ink_crimson(), ink_ember())
+    let bot = braille_row("RADSIM", 1, truecolor, ink_crimson(), ink_ember())
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str(top)
+    out.push_str("  ")
+    out.push_str(ink_text(tag, truecolor, ink_plasma()))
+    out.push_str("\n")
+    out.push_str(bot)
+    out.push_str("  ")
+    out.push_str(ink_text("❯", truecolor, ink_ember()))
+    out.push_str(" ")
+    out.push_str(ink_text("sanguine agent", truecolor, ink_rose()))
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// ── Provider / model tag helpers ──────────────────────────────────────────
+
+/// Keep printable ASCII, collapse whitespace, drop control/non-ASCII bytes.
+priv fn sanitize_tag(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let max_len: u64 = 56
+    let pending_space = false
+    for c in raw.chars() {
+        if out.len() >= max_len {
+            break
+        }
+        let cp = c.to_u64()
+        if cp == 32 || cp == 9 {
+            if out.len() > 0 {
+                pending_space = true
+            }
+            continue
+        }
+        if cp < 33 || cp > 126 {
+            continue
+        }
+        if pending_space {
+            if out.len() + 1 >= max_len {
+                break
+            }
+            out.push_byte(' ')
+            pending_space = false
+        }
+        out.push_byte(cp.to_u8())
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn cap_tag(s: str) -> str {
+    let max_len: u64 = 56
+    if s.len() <= max_len {
+        return s.clone()
+    }
+    let cut = s[0..max_len].clone()
+    trim_end_spaces(cut)
+}
+
+priv fn format_agent_tag(provider: str, model: str) -> str {
+    let p = sanitize_tag(provider)
+    let m = sanitize_tag(model)
+    if p.is_empty() && m.is_empty() {
+        return "radsim agent"
+    }
+    if p.is_empty() {
+        return cap_tag(m)
+    }
+    if m.is_empty() {
+        return cap_tag(p)
+    }
+    let joined = "$p/$m"
+    cap_tag(joined)
+}

@@ -198,6 +198,34 @@ pub fn parse_models_response(raw: str) -> Vec<str> {
     ids
 }
 
+/// Build a /bin/sh argv that exports RUNPOD_API_KEY for runpodctl without
+/// leaking the key into logs. The key is supplied to the shell as $1, exported,
+/// shifted away, then runpodctl is exec'd with the remaining argv.
+pub fn build_runpodctl_wrapped_argv(api_key: str, argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "-c".clone(),
+        "RUNPOD_API_KEY=\"$1\"; export RUNPOD_API_KEY; shift; exec \"$@\"".clone(),
+        "radsim-runpodctl".clone(),
+    ]
+    out.push(api_key.trim().clone())
+    out.push("runpodctl".clone())
+    for a in argv {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Run runpodctl, injecting the resolved RunPod platform API key through the
+/// environment so keys stored only in ~/.radsim/.env or RADSIM_API_KEY work too.
+pub fn run_runpodctl(argv: Vec<str>, timeout_s: u64) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let key = resolve_api_key_for_provider(.RunPod)
+    if !key.trim().is_empty() {
+        let sh_args = build_runpodctl_wrapped_argv(key, argv)
+        return run_cmd_capture("/bin/sh", sh_args, "", timeout_s)
+    }
+    run_cmd_capture("runpodctl", argv, "", timeout_s)
+}
+
 pub fn check_endpoint_models(base_url: str, api_key: str) -> Vec<str> needs { std.sys.Process } {
     let empty: Vec<str> = []
     if base_url.trim().is_empty() { return empty }
@@ -220,7 +248,16 @@ pub fn wire_self_to_runpod_at(
         JsonFieldPair { key: "runpod_model", raw_value: json_quote(model) },
         JsonFieldPair { key: "runpod_pod_id", raw_value: json_quote(pod_id) },
     ]
-    update_settings_json_at(config_dir, patches)
+    let ok_settings = update_settings_json_at(config_dir, patches)
+    // Keep ~/.radsim/.env in sync too (preserving API keys) so provider/model survive restarts.
+    let ok_env = persist_provider_model_selection_at(config_dir, .RunPod, model)
+    // persist_provider_model_selection_at also updates last_provider/last_model, re-apply runpod fields.
+    let _final = update_settings_json_at(config_dir, [
+        JsonFieldPair { key: "runpod_base_url", raw_value: json_quote(base_url) },
+        JsonFieldPair { key: "runpod_model", raw_value: json_quote(model) },
+        JsonFieldPair { key: "runpod_pod_id", raw_value: json_quote(pod_id) },
+    ])
+    ok_settings || ok_env
 }
 
 pub fn wire_self_to_runpod(base_url: str, model: str, pod_id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -275,7 +312,7 @@ pub fn deploy_runpod_pod(
     }
     let wait = if wait_seconds == 0 { 600 } else { wait_seconds }
     let argv = build_runpod_pod_create_argv(name, m.clone(), gpu_id, cloud_type, 60, wait)
-    let res = run_cmd_capture("runpodctl", argv, "", wait + 120)
+    let res = run_runpodctl(argv, wait + 120)
     if !res.ok {
         let out = "runpod deploy failed (runpodctl pod create):\n"
         out.push(res.output.trim().clone())
@@ -419,7 +456,7 @@ pub fn run_runpod_tool(args_json: str, cwd: str) -> ToolResult needs { std.sys.E
 
     if action == "list" {
         let argv: Vec<str> = ["pod".clone(), "list".clone(), "-o".clone(), "json".clone()]
-        let res = run_cmd_capture("runpodctl", argv, "", 30)
+        let res = run_runpodctl(argv, 30)
         if !res.ok {
             let out = "runpod list failed (runpodctl pod list):\n"
             out.push(res.output.trim().clone())
@@ -492,7 +529,7 @@ pub fn run_runpod_tool(args_json: str, cwd: str) -> ToolResult needs { std.sys.E
             return ToolResult { ok: false, output: "runpod stop: missing pod_id" }
         }
         let argv: Vec<str> = ["pod".clone(), "stop".clone(), pid.clone()]
-        let res = run_cmd_capture("runpodctl", argv, "", 60)
+        let res = run_runpodctl(argv, 60)
         if !res.ok {
             let out = "runpod stop failed for pod ${pid}:\n"
             out.push(res.output.trim().clone())
@@ -510,7 +547,7 @@ pub fn run_runpod_tool(args_json: str, cwd: str) -> ToolResult needs { std.sys.E
             return ToolResult { ok: false, output: "runpod terminate: missing pod_id" }
         }
         let argv: Vec<str> = ["pod".clone(), "delete".clone(), pid.clone()]
-        let res = run_cmd_capture("runpodctl", argv, "", 60)
+        let res = run_runpodctl(argv, 60)
         if !res.ok {
             let out = "runpod terminate failed for pod ${pid}:\n"
             out.push(res.output.trim().clone())
