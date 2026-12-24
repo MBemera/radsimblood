@@ -325,7 +325,8 @@ Environment variables:
   OPENROUTER_API_KEY       OpenRouter API key
   OPENAI_API_KEY           OpenAI API key
   ANTHROPIC_API_KEY        Anthropic Claude API key
-  RUNPOD_API_KEY           RunPod API key
+  RUNPOD_API_KEY           RunPod platform API key (pods, endpoints)
+  RUNPOD_VLLM_API_KEY      Optional bearer token for self-hosted vLLM endpoints
 """
 }
 
@@ -464,6 +465,14 @@ pub fn parse_settings_u64(raw_settings_json: str, key: str, fallback: u64) -> u6
     fallback
 }
 
+/// Parse a string field from settings.json text (tolerates absent/malformed JSON).
+pub fn parse_settings_string(raw_settings_json: str, key: str, fallback: str) -> str {
+    if raw_settings_json.trim().is_empty() { return fallback.clone() }
+    let cur = std.json.Cursor.new(raw_settings_json)
+    let v = cur.str_or(key, "") catch { std.json.Bad { .. } => "" }
+    if v.trim().is_empty() { fallback.clone() } else { v.trim().clone() }
+}
+
 priv fn load_settings_raw() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.is_empty() {
@@ -558,6 +567,69 @@ pub fn resolve_api_key_for_provider(p: Provider) -> str needs { std.sys.Env, std
         }
     }
     ""
+}
+
+/// True when the endpoint is a self-hosted / local inference server (RunPod pod
+/// proxy or loopback) that normally needs no cloud API bearer token.
+pub fn is_self_hosted_inference_url(url: str) -> bool {
+    let l = to_ascii_lower(url.trim())
+    if l.is_empty() { return false }
+    if l.starts_with("http://127.0.0.1") || l.starts_with("http://localhost") || l.starts_with("https://localhost") || l.starts_with("http://0.0.0.0") || l.starts_with("http://[::1]") {
+        return true
+    }
+    l.contains(".proxy.runpod.net")
+}
+
+/// Pure inference-key decision (testable): explicit CLI key wins; self-hosted
+/// RunPod/local vLLM endpoints never receive the RunPod platform key, only an
+/// optional RUNPOD_VLLM_API_KEY; cloud providers use RADSIM_API_KEY then their
+/// provider key.
+pub fn resolve_inference_key_value(
+    provider: Provider,
+    base_url: str,
+    cli_key: Option<str>,
+    radsim_key: Option<str>,
+    provider_key: Option<str>,
+    runpod_vllm_key: Option<str>,
+) -> str {
+    if cli_key is .Some(k) {
+        let t = k.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    if provider == .RunPod && is_self_hosted_inference_url(base_url) {
+        if runpod_vllm_key is .Some(k) {
+            let t = k.trim()
+            if !t.is_empty() { return t.clone() }
+        }
+        return ""
+    }
+    if radsim_key is .Some(k) {
+        let t = k.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    if provider_key is .Some(k) {
+        let t = k.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    ""
+}
+
+pub fn resolve_inference_api_key(provider: Provider, base_url: str, cli_key: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dotenv = load_radsim_dotenv()
+    let raw = resolve_inference_key_value(
+        provider,
+        base_url,
+        cli_key,
+        lookup_env_or_dotenv("RADSIM_API_KEY", dotenv),
+        lookup_env_or_dotenv(provider_env_var(provider), dotenv),
+        lookup_env_or_dotenv("RUNPOD_VLLM_API_KEY", dotenv),
+    )
+    if raw.is_empty() && provider == .RunPod && !is_self_hosted_inference_url(base_url) {
+        if read_runpodctl_apikey() is .Some(k) {
+            return k
+        }
+    }
+    raw
 }
 
 pub fn resolve_base_url_for_provider(p: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -685,10 +757,45 @@ pub fn persist_provider_model_selection(provider: Provider, model: str) -> bool 
     false
 }
 
+priv fn resolve_base_url_with_dotenv(p: Provider, dotenv: Map<str, str>, settings_raw: str) -> str needs { std.sys.Env } {
+    if lookup_env_or_dotenv("RADSIM_BASE_URL", dotenv) is .Some(u) {
+        return u
+    }
+    if p == .RunPod {
+        if lookup_env_or_dotenv("RUNPOD_BASE_URL", dotenv) is .Some(u) {
+            return u
+        }
+        let saved = parse_settings_string(settings_raw, "runpod_base_url", "")
+        if !saved.is_empty() {
+            return saved
+        }
+    }
+    default_base_url_for(p)
+}
+
+priv fn resolve_inference_api_key_with_dotenv(provider: Provider, base_url: str, cli_key: Option<str>, dotenv: Map<str, str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = resolve_inference_key_value(
+        provider,
+        base_url,
+        cli_key,
+        lookup_env_or_dotenv("RADSIM_API_KEY", dotenv),
+        lookup_env_or_dotenv(provider_env_var(provider), dotenv),
+        lookup_env_or_dotenv("RUNPOD_VLLM_API_KEY", dotenv),
+    )
+    if raw.is_empty() && provider == .RunPod && !is_self_hosted_inference_url(base_url) {
+        if read_runpodctl_apikey() is .Some(k) {
+            return k
+        }
+    }
+    raw
+}
+
 pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } {
+    // Single pass over ~/.radsim/.env and settings.json for the whole startup path.
     let dotenv = load_radsim_dotenv()
-    let saved_provider = load_settings_string("last_provider", "")
-    let saved_model = load_settings_string("last_model", "")
+    let settings_raw = load_settings_raw()
+    let saved_provider = parse_settings_string(settings_raw.clone(), "last_provider", "")
+    let saved_model = parse_settings_string(settings_raw.clone(), "last_model", "")
 
     // Provider resolution: CLI > process env > saved settings > dotenv > OpenRouter
     let prov_str = resolve_provider_preference(
@@ -711,19 +818,16 @@ pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } 
         default_model_for(provider),
     )
 
-    // API key resolution: CLI > RADSIM_API_KEY > provider-specific env var > ~/.radsim/.env
-    let api_key = if cli.api_key is .Some(k) {
-        k.clone()
-    } else {
-        resolve_api_key_for_provider(provider)
-    }
+    // Base URL resolution: RADSIM_BASE_URL > RUNPOD_BASE_URL (for runpod) > saved runpod_base_url > provider default
+    let base_url = resolve_base_url_with_dotenv(provider, dotenv, settings_raw.clone())
 
-    // Base URL resolution: RADSIM_BASE_URL > RUNPOD_BASE_URL (for runpod) > provider default
-    let base_url = resolve_base_url_for_provider(provider)
-    let settings_raw = load_settings_raw()
-    let auto_confirm = if cli.yes { true } else { parse_settings_bool(settings_raw, "auto_confirm", false) }
-    let teach_mode = parse_settings_bool(settings_raw, "teach_mode", false)
-    let max_turns_raw = parse_settings_u64(settings_raw, "max_turns", 50u64)
+    // Inference API key: self-hosted RunPod proxy / local vLLM endpoints do not
+    // receive the RunPod platform key; cloud providers use RADSIM_API_KEY then
+    // their provider-specific key. RUNPOD_VLLM_API_KEY enables optional vLLM auth.
+    let api_key = resolve_inference_api_key_with_dotenv(provider, base_url.clone(), cli.api_key.clone(), dotenv)
+    let auto_confirm = if cli.yes { true } else { parse_settings_bool(settings_raw.clone(), "auto_confirm", false) }
+    let teach_mode = parse_settings_bool(settings_raw.clone(), "teach_mode", false)
+    let max_turns_raw = parse_settings_u64(settings_raw.clone(), "max_turns", 50u64)
     let max_turns = if max_turns_raw < 5u64 {
         5u64
     } else if max_turns_raw > 500u64 {
@@ -738,7 +842,7 @@ pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } 
         api_key: api_key,
         base_url: base_url,
         stream: !cli.no_stream,
-        show_reasoning: resolve_show_reasoning(cli),
+        show_reasoning: resolve_reasoning_preference(cli.show_reasoning, lookup_env_or_dotenv("RADSIM_REASONING", dotenv), settings_raw.clone(), true),
         auto_confirm: auto_confirm,
         safe_mode: cli.safe,
         teach_mode: teach_mode,

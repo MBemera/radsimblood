@@ -230,23 +230,120 @@ pub fn is_under_dir(path: str, dir: str) -> bool {
 
 /// Return true if a directory name is a credential/key directory (mirrors radsim/tools/validation.py).
 pub fn is_secret_dir_name(name: str) -> bool {
-    let lower = to_ascii_lower(name)
-    lower == ".ssh" || lower == ".aws" || lower == ".gnupg"
-        || lower == ".kube" || lower == ".docker" || lower == ".gcloud"
+    let n = name.len()
+    seg_eq_ci(name, 0, n, ".ssh")
+        || seg_eq_ci(name, 0, n, ".aws")
+        || seg_eq_ci(name, 0, n, ".gnupg")
+        || seg_eq_ci(name, 0, n, ".kube")
+        || seg_eq_ci(name, 0, n, ".docker")
+        || seg_eq_ci(name, 0, n, ".gcloud")
+}
+
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn seg_eq_ci(path: str, start: u64, end: u64, needle: str) -> bool {
+    if end < start || end - start != needle.len() { return false }
+    let i: u64 = 0
+    while i < needle.len() {
+        if lower_ascii_byte(path.byte(start + i)) != needle.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn seg_is_secret_dir(path: str, start: u64, end: u64) -> bool {
+    seg_eq_ci(path, start, end, ".ssh")
+        || seg_eq_ci(path, start, end, ".aws")
+        || seg_eq_ci(path, start, end, ".gnupg")
+        || seg_eq_ci(path, start, end, ".kube")
+        || seg_eq_ci(path, start, end, ".docker")
+        || seg_eq_ci(path, start, end, ".gcloud")
+}
+
+priv fn slice_starts_ci(path: str, start: u64, end: u64, prefix: str) -> bool {
+    if end < start || end - start < prefix.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if lower_ascii_byte(path.byte(start + i)) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn slice_ends_ci(path: str, start: u64, end: u64, suffix: str) -> bool {
+    if end < start || end - start < suffix.len() { return false }
+    let off = end - suffix.len()
+    let i: u64 = 0
+    while i < suffix.len() {
+        if lower_ascii_byte(path.byte(off + i)) != suffix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Allocation-free SECRET_READ_FILE_GLOBS basename check on path[start..end].
+priv fn is_secret_basename_ci(path: str, start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    if seg_eq_ci(path, start, end, ".env")
+        || slice_starts_ci(path, start, end, ".env.")
+        || slice_ends_ci(path, start, end, ".env")
+        || seg_eq_ci(path, start, end, ".npmrc")
+        || seg_eq_ci(path, start, end, ".pypirc")
+        || seg_eq_ci(path, start, end, ".netrc")
+        || seg_eq_ci(path, start, end, ".git-credentials")
+        || seg_eq_ci(path, start, end, "credentials")
+        || seg_eq_ci(path, start, end, "credentials.json")
+        || seg_eq_ci(path, start, end, "secrets.json") {
+        return true
+    }
+    if slice_starts_ci(path, start, end, "id_rsa")
+        || slice_starts_ci(path, start, end, "id_dsa")
+        || slice_starts_ci(path, start, end, "id_ecdsa")
+        || slice_starts_ci(path, start, end, "id_ed25519") {
+        return true
+    }
+    if slice_ends_ci(path, start, end, ".pem")
+        || slice_ends_ci(path, start, end, ".key")
+        || slice_ends_ci(path, start, end, ".pfx")
+        || slice_ends_ci(path, start, end, ".p12")
+        || slice_ends_ci(path, start, end, ".keystore")
+        || slice_ends_ci(path, start, end, ".jks") {
+        return true
+    }
+    if slice_starts_ci(path, start, end, "service-account") && slice_ends_ci(path, start, end, ".json") {
+        return true
+    }
+    false
+}
+
+/// Allocation-free scan for a credential directory component in an already
+/// normalized path.
+priv fn path_has_secret_dir_normalized(norm: str) -> bool {
+    let n = norm.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || norm.byte(i) == '/' {
+            if i > start && seg_is_secret_dir(norm, start, i) {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
 }
 
 /// Return true when a directory path (raw or canonical) contains a credential directory
 /// component such as `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, or `.gcloud`.
 pub fn path_has_secret_dir(path: str) -> bool {
     if path.is_empty() { return false }
-    let norm = std.path.normalize(path)
-    let segs = split_path_segments(norm)
-    for seg in segs {
-        if is_secret_dir_name(seg) {
-            return true
-        }
+    if path.contains("..") {
+        return path_has_secret_dir_normalized(std.path.normalize(path))
     }
-    false
+    path_has_secret_dir_normalized(path)
 }
 
 /// Direct name test for SECRET_READ_FILE_GLOBS, avoiding 22 glob evaluations per candidate.
@@ -286,30 +383,31 @@ priv fn is_secret_file_basename(base_lower: str) -> bool {
 
 priv fn check_secret_candidate(candidate: str) -> SafetyVerdict {
     if candidate.is_empty() { return SafetyVerdict { allowed: true } }
-    let norm = std.path.normalize(candidate)
-    let segs = split_path_segments(norm)
-    if segs.is_empty() { return SafetyVerdict { allowed: true } }
-    let base = segs[segs.len() - 1]
-    let base_lower = to_ascii_lower(base)
+    let normalized = candidate.contains("..")
+    let norm_owned = if normalized { std.path.normalize(candidate) } else { "" }
+    let path = if normalized { norm_owned } else { candidate }
+    if path.is_empty() { return SafetyVerdict { allowed: true } }
 
-    // Mirrors SECRET_READ_FILE_GLOBS in radsim/tools/validation.py
-    if is_secret_file_basename(base_lower) {
+    // Last non-empty path segment (allocation-free slice; lowercase once for basename).
+    let plen = path.len()
+    let last_end = plen
+    while last_end > 0 && path.byte(last_end - 1) == '/' { last_end -= 1 }
+    if last_end == 0 { return SafetyVerdict { allowed: true } }
+    let last_start = last_end
+    while last_start > 0 && path.byte(last_start - 1) != '/' { last_start -= 1 }
+    if is_secret_basename_ci(path, last_start, last_end) {
         return SafetyVerdict {
             allowed: false,
-            reason: "secret file ($base)",
+            reason: "secret file (${path[last_start..last_end]})",
         }
     }
-
-    // Mirrors SECRET_READ_DIR_NAMES in radsim/tools/validation.py
-    for seg in segs {
-        if is_secret_dir_name(seg) {
-            return SafetyVerdict {
-                allowed: false,
-                reason: "secret directory ($seg/)",
-            }
+    // Secret directory component check across all segments (no Vec allocation).
+    if path_has_secret_dir_normalized(path) {
+        return SafetyVerdict {
+            allowed: false,
+            reason: "secret directory",
         }
     }
-
     SafetyVerdict { allowed: true }
 }
 

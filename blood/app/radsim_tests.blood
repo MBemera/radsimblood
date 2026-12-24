@@ -1672,6 +1672,12 @@ test "openrouter live catalog fetch, parse, cache, filter, and format helpers" {
     let free = filter_openrouter_models(models.clone(), "FREE")
     assert free.len() == 1 && free[0].id == "acme/model:free"
     assert filter_openrouter_models(models.clone(), "zzzz").is_empty()
+    // Fuzzy subsequence search finds models without contiguous substrings.
+    assert fuzzy_model_score("z-ai/glm-5.3-flash", "Z.ai: GLM 5.3 Flash", "glm53f") > 0
+    let fuzzy = filter_openrouter_models(models.clone(), "glm53f")
+    assert fuzzy.len() == 1 && fuzzy[0].id == "z-ai/glm-5.3-flash"
+    assert fuzzy_model_score("z-ai/glm-5.3-flash", "Z.ai: GLM 5.3 Flash", "zzz") == 0
+    assert find_openrouter_model(models.clone(), "glm53f") is .Some(fm) && fm.id == "z-ai/glm-5.3-flash"
     assert find_openrouter_model(models.clone(), "deepseek/deepseek-v4.1-flash") is .Some(m) && m.id == "deepseek/deepseek-v4.1-flash"
     assert find_openrouter_model(models.clone(), "acme") is .Some(m2) && m2.id == "acme/model:free"
     assert find_openrouter_model(models.clone(), "zzzz") is .None
@@ -1691,5 +1697,217 @@ test "openrouter live catalog fetch, parse, cache, filter, and format helpers" {
     assert static_other.contains("[claude]") && static_other.contains("[runpod]")
     assert !static_other.contains("[openrouter]")
     assert format_non_openrouter_static("zzzz-no-match").is_empty()
+    }
+}
+
+// ── RunPod inference wiring tests ───────────────────────────────────────────
+
+test "runpod self-hosted inference URLs and key selection" {
+    assert is_self_hosted_inference_url("https://abc123-8000.proxy.runpod.net/v1")
+    assert is_self_hosted_inference_url("http://127.0.0.1:8000/v1")
+    assert is_self_hosted_inference_url("http://localhost:8000/v1")
+    assert !is_self_hosted_inference_url("https://openrouter.ai/api/v1")
+    assert !is_self_hosted_inference_url("https://api.openai.com/v1")
+    assert !is_self_hosted_inference_url("")
+
+    // RunPod pod proxy never receives the RunPod platform key by default.
+    assert resolve_inference_key_value(
+        .RunPod, "https://p-8000.proxy.runpod.net/v1", .None,
+        .Some("sk-radsim"), .Some("rp-platform-key"), .None,
+    ) == ""
+    // Optional vLLM API key is used when present.
+    assert resolve_inference_key_value(
+        .RunPod, "https://p-8000.proxy.runpod.net/v1", .None,
+        .Some("sk-radsim"), .Some("rp-platform-key"), .Some("vllm-secret"),
+    ) == "vllm-secret"
+    // Explicit CLI key always wins.
+    assert resolve_inference_key_value(
+        .RunPod, "http://127.0.0.1:8000/v1", .Some("cli-key"),
+        .Some("sk-radsim"), .Some("rp-platform-key"), .Some("vllm-secret"),
+    ) == "cli-key"
+    // Cloud providers use RADSIM_API_KEY then their provider key.
+    assert resolve_inference_key_value(
+        .OpenRouter, "https://openrouter.ai/api/v1", .None,
+        .Some("sk-radsim"), .Some("sk-or-provider"), .None,
+    ) == "sk-radsim"
+    assert resolve_inference_key_value(
+        .Claude, "https://api.anthropic.com/v1", .None,
+        .None, .Some("sk-ant-provider"), .None,
+    ) == "sk-ant-provider"
+    assert resolve_inference_key_value(
+        .OpenAi, "https://api.openai.com/v1", .None,
+        .None, .None, .None,
+    ) == ""
+
+    // runpodctl env wrapper carries the key as $1 and never puts it in the command text.
+    let wrapped = build_runpodctl_wrapped_argv("rp-secret-key", ["pod".clone(), "list".clone()])
+    assert wrapped[0] == "-c"
+    assert wrapped[1].contains("RUNPOD_API_KEY=\"$1\"")
+    assert !wrapped[1].contains("rp-secret-key")
+    assert wrapped[3] == "rp-secret-key"
+    assert wrapped[4] == "runpodctl"
+    assert wrapped[5] == "pod" && wrapped[6] == "list"
+}
+
+test "runpod self-wire persists provider/model to settings and env" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_runpod_wire_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg_dir = std.path.join(tmp.path(), ".radsim")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let env_path = std.path.join(cfg_dir, ".env")
+        std.sys.write_text(env_path.clone(), "RADSIM_PROVIDER=\"openrouter\"\nRADSIM_MODEL=\"z-ai/glm-5.3\"\nRUNPOD_API_KEY=\"rp-valid-key-1234567890abcdef\"\n")?
+        let settings_path = std.path.join(cfg_dir, "settings.json")
+        std.sys.write_text(settings_path.clone(), "{\"custom_flag\": true}\n")?
+
+        assert wire_self_to_runpod_at(cfg_dir.clone(), "https://p-8000.proxy.runpod.net/v1", "Qwen/Qwen3-Coder-30B-A3B-Instruct", "p")
+        let stxt = std.sys.Fs.read_text(settings_path)?
+        let cur = std.json.Cursor.new(stxt)
+        assert (cur.str_or("last_provider", "") catch { std.json.Bad { .. } => "" }) == "runpod"
+        assert (cur.str_or("last_model", "") catch { std.json.Bad { .. } => "" }) == "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+        assert (cur.str_or("runpod_base_url", "") catch { std.json.Bad { .. } => "" }) == "https://p-8000.proxy.runpod.net/v1"
+        assert (cur.str_or("runpod_pod_id", "") catch { std.json.Bad { .. } => "" }) == "p"
+        assert (cur.bool_or("custom_flag", false) catch { std.json.Bad { .. } => false })
+        let etxt = std.sys.Fs.read_text(env_path)?
+        assert etxt.contains("RADSIM_PROVIDER=\"runpod\"")
+        assert etxt.contains("RADSIM_MODEL=\"Qwen/Qwen3-Coder-30B-A3B-Instruct\"")
+        assert etxt.contains("RUNPOD_API_KEY=\"rp-valid-key-1234567890abcdef\"")
+        assert !etxt.contains("RADSIM_BASE_URL")
+    }
+}
+
+// ── Custom RadSim font tests ────────────────────────────────────────────────
+
+test "custom radsim font renders badges, headers, and compact wordmark" {
+    assert font_supports_char("A")
+    assert font_supports_char(" ")
+    assert !font_supports_char("")
+    assert !font_supports_char("\n")
+    assert !font_supports_char("é")
+    let row0 = glyph_row("A", 0)
+    assert row0.len() == 5 && row0.contains("#")
+    assert glyph_row("A", 8) == "....."
+
+    let braille = render_font_text("RADSIM")
+    assert !braille.is_empty()
+    let lines = braille.lines()
+    assert lines.len() == 2
+    assert braille.contains("⣏") || braille.contains("⡇")
+    assert !braille.contains("\x1b[") && !braille.contains("\n\n")
+    assert render_font_text("") == ""
+
+    let blk = render_font_text_block("RADSIM")
+    assert blk.lines().len() >= 7 && blk.lines().len() <= 8
+    assert blk.contains("█")
+    assert !blk.contains("\x1b[")
+
+    let compact_plain = render_compact_wordmark(false)
+    assert compact_plain.lines().len() == 4
+    assert compact_plain.contains("▀") || compact_plain.contains("▄") || compact_plain.contains("█")
+    assert !compact_plain.contains("\x1b[")
+    let compact_tc = render_compact_wordmark(true)
+    assert compact_tc.contains("\x1b[38;2;")
+
+    let badge = render_agent_badge(true)
+    assert badge.contains("sanguine agent")
+    assert badge.contains("\x1b[38;2;")
+    let badge_plain = render_agent_badge(false)
+    assert badge_plain.contains("RADSIM") || badge_plain.contains("█")
+    assert !badge_plain.contains("\x1b[")
+
+    let hdr = render_agent_header("openrouter", "z-ai/glm-5.3-flash", true)
+    assert hdr.lines().len() == 2
+    assert hdr.contains("openrouter/z-ai/glm-5.3-flash")
+    assert hdr.contains("sanguine agent")
+    assert hdr.contains("\x1b[38;2;")
+    let hdr_plain = render_agent_header("runpod", "Qwen/Qwen3-Coder", false)
+    assert !hdr_plain.contains("\x1b[")
+    assert hdr_plain.contains("runpod/Qwen/Qwen3-Coder")
+    // Control/escape characters in tags are sanitized out.
+    let hdr_bad = render_agent_header("bad\x1b[31m", "evil\nmodel", false)
+    assert !hdr_bad.contains("\x1b[") && hdr_bad.lines().len() == 2
+}
+
+// ── Terminal chrome / OSC sequence tests ────────────────────────────────────
+
+test "terminal chrome sequences cover title, progress, cursor, links, clipboard, notify" {
+    assert osc_title("RADSIM") == "\x1b]0;RADSIM\x07"
+    let t_esc = osc_title("a\x1b[31m\nb")
+    assert !t_esc.contains("\x1b[31m") && t_esc.contains("a[31m b")
+    assert osc_progress_indeterminate() == "\x1b]9;4;3\x07"
+    assert osc_progress_percent(42) == "\x1b]9;4;1;42\x07"
+    assert osc_progress_percent(250) == "\x1b]9;4;1;100\x07"
+    assert osc_progress_error(100) == "\x1b]9;4;2;100\x07"
+    assert osc_progress_clear() == "\x1b]9;4;0\x07"
+    assert osc_cursor_shape("bar") == "\x1b[6 q"
+    assert osc_cursor_shape("block") == "\x1b[2 q"
+    assert osc_cursor_shape("default") == "\x1b[0 q"
+    assert osc_notify("RADSIM", "done") == "\x1b]777;notify;RADSIM;done\x07"
+    let link = hyperlink("https://openrouter.ai", "OpenRouter")
+    assert link.starts_with("\x1b]8;;https://openrouter.ai\x1b\\")
+    assert link.ends_with("\x1b]8;;\x1b\\")
+    assert link.contains("OpenRouter")
+    assert hyperlink("", "plain") == "plain"
+
+    let clip = clipboard_osc52("hello", false)
+    assert clip == "\x1b]52;c;aGVsbG8=\x07"
+    let tclip = clipboard_osc52("hello", true)
+    assert tclip.starts_with("\x1bPtmux;\x1b\x1b]52;c;")
+    assert tclip.ends_with("\x07\x1b\\")
+    assert clipboard_osc52("", false) == ""
+
+    assert chrome_title_text("openrouter", "glm", "thinking") == "RADSIM BLOOD · thinking · openrouter/glm"
+    assert chrome_title_text("", "", "") == "RADSIM BLOOD"
+    assert sanitize_chrome_text("  hello\nworld\x1b[31m  ") == "hello world[31m"
+}
+
+// ── Performance fast-path correctness tests ─────────────────────────────────
+
+test "grep literal fast path matches content, count, context, files_only semantics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_grep_fast_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(std.path.join(tmp.path(), "a.txt"), "alpha\nneedle one\nbeta\nneedle two\nneedle three\n")?
+        std.sys.write_text(std.path.join(tmp.path(), "b.txt"), "nothing here\nneedle again\n")?
+        let cfg = Config { provider: .OpenRouter, model: DEFAULT_OPENROUTER_MODEL, api_key: "", base_url: "http://127.0.0.1:1/v1", print_mode: true }
+        let state = ToolState {}
+        let dirq = json_quote(tmp.path())
+        let r_content = execute_tool("grep_search", "{\"pattern\":\"needle\",\"directory_path\":$dirq}", cfg, mut state)
+        assert r_content.ok
+        assert r_content.output.contains("a.txt:2:needle one")
+        assert r_content.output.contains("a.txt:4:needle two")
+        assert r_content.output.contains("a.txt:5:needle three")
+        assert r_content.output.contains("b.txt:2:needle again")
+        let r_count = execute_tool("grep_search", "{\"pattern\":\"needle\",\"output_mode\":\"count\",\"directory_path\":$dirq}", cfg, mut state)
+        assert r_count.output.contains("a.txt: 3") && r_count.output.contains("b.txt: 1")
+        let r_files = execute_tool("grep_search", "{\"pattern\":\"needle\",\"output_mode\":\"files_only\",\"directory_path\":$dirq}", cfg, mut state)
+        assert r_files.output.contains("a.txt") && r_files.output.contains("b.txt")
+        let r_ctx = execute_tool("grep_search", "{\"pattern\":\"needle one\",\"context_lines\":1,\"directory_path\":$dirq}", cfg, mut state)
+        assert r_ctx.output.contains("a.txt:1-alpha") && r_ctx.output.contains("a.txt:2:needle one") && r_ctx.output.contains("a.txt:3-beta")
+        let r_miss = execute_tool("grep_search", "{\"pattern\":\"absent_literal_xyz\",\"directory_path\":$dirq}", cfg, mut state)
+        assert r_miss.output.contains("no matches")
+        let r_empty = execute_tool("grep_search", "{\"pattern\":\"\",\"directory_path\":$dirq}", cfg, mut state)
+        assert r_empty.ok
+    }
+}
+
+test "SSE canonical fast path and auto-memory store probe" {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n"
+    let resp = parse_openai_sse(sse)
+    assert resp.text == "Hello world"
+    let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\"A\\\"B\"},\"finish_reason\":null}]}\n\n"
+    let resp2 = parse_openai_sse(sse2)
+    assert resp2.text == "A\"B"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_bbb_probe_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let missing = std.path.join(tmp.path(), "no-such-dir")
+        assert !bbb_store_has_data(missing)
+        let empty = std.path.join(tmp.path(), "empty")
+        std.sys.Fs.make_dir_all(empty)?
+        assert !bbb_store_has_data(empty)
+        std.sys.write_text(std.path.join(empty, "CURRENT"), "1\n")?
+        assert bbb_store_has_data(empty)
     }
 }

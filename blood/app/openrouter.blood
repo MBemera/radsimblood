@@ -152,18 +152,37 @@ pub fn load_openrouter_models_cache() -> Vec<ModelEntry> needs { std.sys.Env, st
     load_openrouter_models_cache_at(openrouter_models_cache_path())
 }
 
-/// Fetch the live OpenRouter model list with curl (public endpoint; API key optional).
-pub fn fetch_openrouter_models_live(base_url: str, api_key: str) -> Vec<ModelEntry> needs { std.sys.Process } {
+/// Fetch the live OpenRouter model list with Blood's in-process HTTP client.
+/// Avoids spawning curl (~6 ms process overhead).
+pub fn fetch_openrouter_models_live(base_url: str, api_key: str) -> Vec<ModelEntry> needs { http.Client } {
     let url_base = if base_url.trim().is_empty() { OPENROUTER_BASE_URL } else { base_url }
-    let argv = build_openrouter_models_curl_argv(url_base, api_key)
-    let res = run_cmd_capture("curl", argv, "", 25)
-    if !res.ok { return [] }
-    parse_openrouter_models_json(res.output)
+    let url = openrouter_models_url(url_base)
+    let key = api_key.trim()
+    let bearer: Option<str> = if key.is_empty() { .None } else { .Some(key.clone()) }
+    let headers: Vec<(str, str)> = [
+        ("HTTP-Referer", "https://github.com/MBemera/Radsim"),
+        ("X-Title", "RadSim Blood"),
+    ]
+    let opts = http.RequestOptions {
+        bearer: bearer,
+        headers: headers,
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: 10_000u64,
+            headers_ms: 15_000u64,
+            total_ms: 15_000u64,
+            idle_ms: 15_000u64,
+        }),
+        max_response_bytes: .Some(4_194_304u64),
+    }
+    let resp = try { http.Client.get(url, opts)? } catch { _ => return [] }
+    if resp.status < 200 || resp.status >= 300 { return [] }
+    let raw = try { resp.text()? } catch { _ => return [] }
+    parse_openrouter_models_json(raw)
 }
 
 /// Fetch live models from OpenRouter and store them in the local cache. Falls
 /// back to the last cached list when the network/API is unavailable.
-pub fn refresh_openrouter_models(base_url: str, api_key: str) -> Vec<ModelEntry> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn refresh_openrouter_models(base_url: str, api_key: str) -> Vec<ModelEntry> needs { std.sys.Env, std.sys.Fs, http.Client } {
     let live = fetch_openrouter_models_live(base_url, api_key)
     if !live.is_empty() {
         let _ok = save_openrouter_models_cache(live.clone())
@@ -172,16 +191,94 @@ pub fn refresh_openrouter_models(base_url: str, api_key: str) -> Vec<ModelEntry>
     load_openrouter_models_cache()
 }
 
-pub fn filter_openrouter_models(models: [ModelEntry], query: str) -> Vec<ModelEntry> {
+priv struct ScoredModel {
+    pub model: ModelEntry
+    pub score: u64
+}
+
+/// Fuzzy score a model against a query: substring hits rank above ordered
+/// subsequence matches (so "glm53f" finds z-ai/glm-5.3-flash), with bonuses
+/// for id matches and prefix hits. Returns 0 when nothing matches.
+pub fn fuzzy_model_score(id: str, label: str, query: str) -> u64 {
     let q = to_ascii_lower(query.trim())
-    let out: Vec<ModelEntry> = []
-    for m in models {
-        if q.is_empty()
-            || to_ascii_lower(m.id).contains(q)
-            || to_ascii_lower(m.label).contains(q)
-        {
-            out.push(ModelEntry { provider: "openrouter", id: m.id.clone(), label: m.label.clone() })
+    if q.is_empty() { return 1 }
+    let lid = to_ascii_lower(id.trim())
+    let llabel = to_ascii_lower(label.trim())
+    let hay = lid.clone()
+    hay.push(" ")
+    hay.push(llabel)
+    let qlen = q.len()
+    let base: u64 = 0
+    let id_pos = try { lid.find(q)? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+    let hy_pos = try { hay.find(q)? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+    if id_pos != 0xFFFF_FFFFu64 {
+        base = 1000
+        if id_pos == 0 { base += 300 }
+        if lid.len() <= qlen + 8 { base += 120 }
+        if lid.len() > qlen {
+            let excess = lid.len() - qlen
+            if excess < 80 { base += 80 - excess }
         }
+        return base
+    }
+    if hy_pos != 0xFFFF_FFFFu64 {
+        base = 900
+        if hay.len() <= qlen + 12 { base += 100 }
+        return base
+    }
+    // Ordered subsequence fallback across id then label.
+    let qi: u64 = 0
+    let hi: u64 = 0
+    let gaps: u64 = 0
+    let last: u64 = 0
+    let matched_first: u64 = 0xFFFF_FFFFu64
+    while qi < qlen && hi < hay.len() {
+        let qb = q.byte(qi)
+        let hb = hay.byte(hi)
+        if qb == ' ' {
+            qi += 1
+            continue
+        }
+        if qb == hb {
+            if matched_first == 0xFFFF_FFFFu64 && hi < lid.len() {
+                matched_first = hi
+            }
+            if qi > 0 && hi > last + 1 { gaps += hi - last - 1 }
+            last = hi
+            qi += 1
+        }
+        hi += 1
+    }
+    if qi < qlen { return 0 }
+    let score: u64 = 300
+    if gaps < 20 { score += (20 - gaps) * 6 } else { score += 1 }
+    if matched_first != 0xFFFF_FFFFu64 && matched_first == 0 { score += 80 }
+    score
+}
+
+pub fn filter_openrouter_models(models: [ModelEntry], query: str) -> Vec<ModelEntry> {
+    let q = query.trim()
+    if q.is_empty() {
+        let all: Vec<ModelEntry> = []
+        for m in models {
+            all.push(ModelEntry { provider: "openrouter", id: m.id.clone(), label: m.label.clone() })
+        }
+        return all
+    }
+    let scored: Vec<ScoredModel> = []
+    for m in models {
+        let sc = fuzzy_model_score(m.id, m.label, q)
+        if sc > 0 {
+            scored.push(ScoredModel {
+                model: ModelEntry { provider: "openrouter", id: m.id.clone(), label: m.label.clone() },
+                score: sc,
+            })
+        }
+    }
+    scored.sort_by { a, b => if a.score == b.score { a.model.id.cmp(b.model.id) } else { b.score.cmp(a.score) } }
+    let out: Vec<ModelEntry> = []
+    for s in scored {
+        out.push(ModelEntry { provider: s.model.provider.clone(), id: s.model.id.clone(), label: s.model.label.clone() })
     }
     out
 }

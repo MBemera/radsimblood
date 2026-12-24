@@ -18,7 +18,7 @@ trap 'rm -f "$OUT_TMP" "$BBB_TMP"; [ -n "$BBB_WORK" ] && rm -rf "$BBB_WORK"' EXI
 
 cd "$ROOT_DIR/blood"
 blood load .
-blood build --release --opt z --lto thin radsim_blood.main -o "$OUT_TMP"
+blood build --release --opt 3 --lto full radsim_blood.main -o "$OUT_TMP"
 
 if command -v strip >/dev/null 2>&1; then
     strip -s "$OUT_TMP" || true

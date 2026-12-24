@@ -171,11 +171,26 @@ pub fn auto_memory_recall_at(query: str, data_dir: str, cwd: str, bbb_bin: str) 
     out
 }
 
+/// Cheap presence probe so an unused/empty BBB data dir avoids spawning bbb at all.
+pub fn bbb_store_has_data(data_dir: str) -> bool needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(data_dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return false }
+    let entries = try { std.sys.Fs.list(data_dir)? } catch { std.sys.IoError { .. } => return false }
+    entries.len() > 0
+}
+
 pub fn auto_memory_context(query: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !auto_memory_enabled() {
         return ""
     }
-    auto_memory_recall_at(query, bbb_data_dir(), ".", find_bbb_binary())
+    if query.trim().is_empty() {
+        return ""
+    }
+    let data_dir = bbb_data_dir()
+    if !bbb_store_has_data(data_dir.clone()) {
+        return ""
+    }
+    auto_memory_recall_at(query, data_dir, ".", find_bbb_binary())
 }
 
 pub fn auto_memory_context_for_tools(user_input: str, tool_calls: [ToolCall]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {

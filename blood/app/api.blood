@@ -431,6 +431,20 @@ pub fn parse_openai_response(body: str) -> ApiResponse {
     resp
 }
 
+priv fn is_sse_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\x0b' || b == '\x0c'
+}
+
+priv fn bytes_match_at(body: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > body.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        if body.byte(at + i) != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
 /// Parse an OpenAI-compatible SSE stream body (`data: {...}\n\n` ... `data: [DONE]`).
 /// Accumulates streamed text deltas, partial tool_calls deltas, and reasoning_details chunks.
 pub fn parse_openai_sse(body: str) -> ApiResponse {
@@ -440,19 +454,63 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
     let tc_args: Vec<str> = []
     let rd_items: Vec<RdAccum> = []
     let native_stop_reason = ""
+    let text_buf = std.bytes.Bytes.with_capacity(1024)
 
     let pos: u64 = 0
     let blen: u64 = body.len()
     while pos < blen {
-        let next_nl = try { body.find_from("\n", pos)? } catch {
-            NotFound { .. } => blen,
+        // Byte scanner: trim SSE lines/payloads by moving indices instead of
+        // allocating two temporary strings per event via str.trim().
+        let start = pos
+        while pos < blen && body.byte(pos) != '\n' { pos += 1 }
+        let end = pos
+        if pos < blen { pos += 1 }
+        while start < end && is_sse_space(body.byte(start)) { start += 1 }
+        while end > start && is_sse_space(body.byte(end - 1)) { end -= 1 }
+        if end - start < 5 { continue }
+        if !(body.byte(start) == 'd' && body.byte(start + 1) == 'a' && body.byte(start + 2) == 't' && body.byte(start + 3) == 'a' && body.byte(start + 4) == ':') { continue }
+        let pstart = start + 5
+        while pstart < end && is_sse_space(body.byte(pstart)) { pstart += 1 }
+        let pend = end
+        while pend > pstart && is_sse_space(body.byte(pend - 1)) { pend -= 1 }
+        if pstart >= pend { continue }
+        if pend - pstart == 6
+            && body.byte(pstart) == '['
+            && body.byte(pstart + 1) == 'D'
+            && body.byte(pstart + 2) == 'O'
+            && body.byte(pstart + 3) == 'N'
+            && body.byte(pstart + 4) == 'E'
+            && body.byte(pstart + 5) == ']' { continue }
+
+        // Fast path for the canonical plain content delta chunk (no escapes).
+        {
+            let cp = "{\"choices\":[{\"delta\":{\"content\":\""
+            let cs = "\"},\"finish_reason\":null}]}"
+            let cplen = cp.len()
+            let cslen = cs.len()
+            if pend - pstart > cplen + cslen
+                && bytes_match_at(body, pstart, cp)
+                && bytes_match_at(body, pend - cslen, cs)
+            {
+                let cstart = pstart + cplen
+                let cend = pend - cslen
+                let ok = true
+                let k = cstart
+                while k < cend {
+                    if body.byte(k) == '\\' || body.byte(k) == '"' {
+                        ok = false
+                        break
+                    }
+                    k += 1
+                }
+                if ok {
+                    text_buf.push_str(body[cstart..cend])
+                    continue
+                }
+            }
         }
-        let raw_line = body[pos..next_nl]
-        pos = if next_nl < blen { next_nl + 1 } else { blen }
-        let line = raw_line.trim()
-        if !line.starts_with("data:") { continue }
-        let payload = line[5..].trim()
-        if payload.is_empty() || payload == "[DONE]" { continue }
+
+        let payload = body[pstart..pend]
 
         let cur = std.json.Cursor.new(payload)
         if (cur.opt_field("error") catch { std.json.Bad { .. } => .None }) is .Some(err_c) {
@@ -488,7 +546,7 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
         if (choice.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
             let chunk = delta.str_or("content", "") catch { std.json.Bad { .. } => "" }
             if !chunk.is_empty() {
-                resp.text.push(chunk)
+                text_buf.push_str(chunk)
             }
             if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds) {
                 loop (r: u64 = 0) {
@@ -530,6 +588,7 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
         }
     }
     resp.reasoning_details = encode_reasoning_details(rd_items)
+    resp.text = text_buf.to_str() catch { std.Malformed { .. } => resp.text }
 
     if resp.error is .None && resp.stop_reason == "error" {
         let detail = if !native_stop_reason.is_empty() {
