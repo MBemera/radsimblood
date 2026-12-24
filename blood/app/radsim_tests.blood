@@ -1546,3 +1546,150 @@ test "core tool schema exposes 22 tools including skill, runpod, and custom_comm
     assert ant.contains("\"runpod\"")
     assert ant.contains("\"custom_command\"")
 }
+
+// ── OpenRouter live catalog + model persistence tests ───────────────────────
+
+test "model and provider resolution keeps saved selection across sessions" {
+    // CLI overrides everything.
+    assert resolve_model_preference(
+        .Some("cli/model"), .Some("env/model"), "openrouter", "saved/model",
+        .Some("openrouter"), .Some("dotenv/model"), "openrouter", "default/model",
+    ) == "cli/model"
+
+    // Real process env overrides saved settings.
+    assert resolve_model_preference(
+        .None, .Some("env/model"), "openrouter", "saved/model",
+        .Some("openrouter"), .Some("dotenv/model"), "openrouter", "default/model",
+    ) == "env/model"
+
+    // Saved selection beats a stale RADSIM_MODEL in ~/.radsim/.env.
+    assert resolve_model_preference(
+        .None, .None, "openrouter", "z-ai/glm-5.3-flash",
+        .Some("openrouter"), .Some("openai/gpt-6.1-sol"), "openrouter", "default/model",
+    ) == "z-ai/glm-5.3-flash"
+
+    // Without a saved model, dotenv value is used for the same provider.
+    assert resolve_model_preference(
+        .None, .None, "", "",
+        .Some("openrouter"), .Some("openai/gpt-6.1-sol"), "openrouter", "default/model",
+    ) == "openai/gpt-6.1-sol"
+
+    // Saved selection for another provider does not leak across switches.
+    assert resolve_model_preference(
+        .None, .None, "openrouter", "z-ai/glm-5.3-flash",
+        .None, .None, "claude", "claude-opus-4-8",
+    ) == "claude-opus-4-8"
+
+    // Dotenv selection for another provider is ignored too.
+    assert resolve_model_preference(
+        .None, .None, "", "",
+        .Some("openrouter"), .Some("openai/gpt-6.1-sol"), "claude", "claude-opus-4-8",
+    ) == "claude-opus-4-8"
+
+    // Default fallback.
+    assert resolve_model_preference(
+        .None, .None, "", "", .None, .None, "openrouter", "default/model",
+    ) == "default/model"
+
+    // Provider precedence: CLI > process env > saved > dotenv > openrouter.
+    assert resolve_provider_preference(.Some("claude"), .Some("openai"), "runpod", .Some("openrouter")) == "claude"
+    assert resolve_provider_preference(.None, .Some("openai"), "runpod", .Some("openrouter")) == "openai"
+    assert resolve_provider_preference(.None, .None, "runpod", .Some("openrouter")) == "runpod"
+    assert resolve_provider_preference(.None, .None, "", .Some("openai")) == "openai"
+    assert resolve_provider_preference(.None, .None, "", .None) == "openrouter"
+}
+
+test "persisting model selection syncs settings.json and .env while preserving keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_model_persist_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg_dir = std.path.join(tmp.path(), ".radsim")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let env_path = std.path.join(cfg_dir, ".env")
+        std.sys.write_text(env_path.clone(), "RADSIM_PROVIDER=\"openrouter\"\nRADSIM_MODEL=\"openai/gpt-6.1-sol\"\nOPENROUTER_API_KEY=\"sk-or-valid-key-1234567890abcdef\"\n")?
+
+        assert persist_provider_model_selection_at(cfg_dir.clone(), .OpenRouter, "z-ai/glm-5.3-flash")
+
+        let settings_path = std.path.join(cfg_dir, "settings.json")
+        let stxt = std.sys.Fs.read_text(settings_path)?
+        let cur = std.json.Cursor.new(stxt)
+        assert (cur.str_or("last_provider", "") catch { std.json.Bad { .. } => "" }) == "openrouter"
+        assert (cur.str_or("last_model", "") catch { std.json.Bad { .. } => "" }) == "z-ai/glm-5.3-flash"
+
+        let etxt = std.sys.Fs.read_text(env_path)?
+        assert etxt.contains("RADSIM_PROVIDER=\"openrouter\"")
+        assert etxt.contains("RADSIM_MODEL=\"z-ai/glm-5.3-flash\"")
+        assert etxt.contains("OPENROUTER_API_KEY=\"sk-or-valid-key-1234567890abcdef\"")
+        let st = std.sys.Fs.stat(std.path.join(cfg_dir, ".env"))?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        // Switching provider persists both files and keeps the old key.
+        assert persist_provider_model_selection_at(cfg_dir.clone(), .Claude, "claude-opus-4-8")
+        let etxt2 = std.sys.Fs.read_text(std.path.join(cfg_dir, ".env"))?
+        assert etxt2.contains("RADSIM_PROVIDER=\"claude\"")
+        assert etxt2.contains("RADSIM_MODEL=\"claude-opus-4-8\"")
+        assert etxt2.contains("OPENROUTER_API_KEY=\"sk-or-valid-key-1234567890abcdef\"")
+    }
+}
+
+test "openrouter live catalog fetch, parse, cache, filter, and format helpers" {
+    provide { std.sys.Host } {
+    // URL and curl argv
+    assert openrouter_models_url("https://openrouter.ai/api/v1/") == "https://openrouter.ai/api/v1/models"
+    let no_auth = build_openrouter_models_curl_argv("https://openrouter.ai/api/v1", "")
+    assert no_auth.contains("https://openrouter.ai/api/v1/models")
+    assert !no_auth.contains("Authorization: Bearer sk-or-test")
+    let with_auth = build_openrouter_models_curl_argv("https://openrouter.ai/api/v1", "sk-or-test")
+    assert with_auth.contains("Authorization: Bearer sk-or-test")
+
+    // Parse live OpenRouter /models payload
+    let raw = "{\"data\":[{\"id\":\"z-ai/glm-5.3-flash\",\"name\":\"Z.ai: GLM 5.3 Flash\"},{\"id\":\"deepseek/deepseek-v4.1-flash\"},{\"id\":\"acme/model:free\",\"name\":\"Acme Free\"}]}"
+    let models = parse_openrouter_models_json(raw)
+    assert models.len() == 3
+    assert models[0].provider == "openrouter"
+    assert models[0].id == "z-ai/glm-5.3-flash" && models[0].label == "Z.ai: GLM 5.3 Flash"
+    assert models[1].label == "deepseek/deepseek-v4.1-flash"
+    assert parse_openrouter_models_json("not json").is_empty()
+    assert parse_openrouter_models_json("").is_empty()
+
+    // Cache encode/decode roundtrip and temp file storage
+    let encoded = encode_openrouter_models_json(models.clone())
+    let decoded = decode_openrouter_models_json(encoded)
+    assert decoded.len() == 3 && decoded[2].label == "Acme Free"
+    assert decode_openrouter_models_json("garbage").is_empty()
+
+    let tmp = std.r#test.TempDir.with_prefix("radsim_or_cache_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let cache_path = std.path.join(tmp.path(), "openrouter_models.json")
+    assert save_openrouter_models_cache_at(cache_path.clone(), models.clone())
+    let loaded = load_openrouter_models_cache_at(cache_path.clone())
+    assert loaded.len() == 3 && loaded[0].id == "z-ai/glm-5.3-flash"
+    assert load_openrouter_models_cache_at(std.path.join(tmp.path(), "missing.json")).is_empty()
+
+    // Filter and find
+    let glm = filter_openrouter_models(models.clone(), "glm")
+    assert glm.len() == 1 && glm[0].id == "z-ai/glm-5.3-flash"
+    let free = filter_openrouter_models(models.clone(), "FREE")
+    assert free.len() == 1 && free[0].id == "acme/model:free"
+    assert filter_openrouter_models(models.clone(), "zzzz").is_empty()
+    assert find_openrouter_model(models.clone(), "deepseek/deepseek-v4.1-flash") is .Some(m) && m.id == "deepseek/deepseek-v4.1-flash"
+    assert find_openrouter_model(models.clone(), "acme") is .Some(m2) && m2.id == "acme/model:free"
+    assert find_openrouter_model(models.clone(), "zzzz") is .None
+
+    // Formatting
+    let listed = format_openrouter_models_list(models.clone(), "glm", 10)
+    assert listed.contains("z-ai/glm-5.3-flash") && listed.contains("Z.ai: GLM 5.3 Flash")
+    let limited = format_openrouter_models_list(models.clone(), "", 1)
+    assert limited.contains("z-ai/glm-5.3-flash")
+    assert limited.contains("2 more")
+    assert format_openrouter_models_list([], "x", 5).contains("no OpenRouter models matched")
+    let count = format_openrouter_models_count(models)
+    assert count.contains("3 models") && count.contains("1 free variants")
+
+    // Static non-OpenRouter fallback excludes OpenRouter entries
+    let static_other = format_non_openrouter_static("")
+    assert static_other.contains("[claude]") && static_other.contains("[runpod]")
+    assert !static_other.contains("[openrouter]")
+    assert format_non_openrouter_static("zzzz-no-match").is_empty()
+    }
+}

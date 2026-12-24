@@ -300,7 +300,7 @@ Options:
       --no-stream          Disable SSE streaming responses
       --reasoning          Show reasoning traces in chat (also /reasoning on|off)
       --no-reasoning       Hide reasoning traces in chat
-      --list-models [Q]    List available models (optional substring filter) and exit
+      --list-models [Q]    List models (live OpenRouter catalog + static others; optional filter) and exit
   -c, --continue           Continue the most recent saved session for the current directory
       --session ID|PATH    Resume a saved session by ID or file path
   -q, --quiet              Compact startup header
@@ -577,33 +577,139 @@ pub fn resolve_base_url_for_provider(p: Provider) -> str needs { std.sys.Env, st
     default_base_url_for(p)
 }
 
+/// Look up a variable from the real process environment only (not ~/.radsim/.env).
+pub fn lookup_process_env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+/// Resolve a string value from a dotenv map, ignoring empty/blank values.
+priv fn dotenv_nonempty(dotenv: Map<str, str>, name: str) -> Option<str> {
+    if dotenv.get_cloned(name) is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+/// Provider precedence: CLI flag > process env > saved settings > ~/.radsim/.env > "openrouter".
+pub fn resolve_provider_preference(
+    cli_provider: Option<str>,
+    process_env_provider: Option<str>,
+    saved_provider: str,
+    dotenv_provider: Option<str>,
+) -> str {
+    if cli_provider is .Some(p) {
+        if !p.trim().is_empty() { return p.trim().clone() }
+    }
+    if process_env_provider is .Some(p) {
+        if !p.trim().is_empty() { return p.trim().clone() }
+    }
+    if !saved_provider.trim().is_empty() {
+        return saved_provider.trim().clone()
+    }
+    if dotenv_provider is .Some(p) {
+        if !p.trim().is_empty() { return p.trim().clone() }
+    }
+    "openrouter"
+}
+
+/// Model precedence: CLI flag > process env > saved settings (matching provider)
+/// > dotenv value for the same provider > provider default. A stale model in
+/// ~/.radsim/.env therefore never overrides a model chosen and stored in
+/// settings.json by /model, /models, /provider or /login.
+pub fn resolve_model_preference(
+    cli_model: Option<str>,
+    process_env_model: Option<str>,
+    saved_provider: str,
+    saved_model: str,
+    dotenv_provider: Option<str>,
+    dotenv_model: Option<str>,
+    effective_provider: str,
+    default_model: str,
+) -> str {
+    if cli_model is .Some(m) {
+        if !m.trim().is_empty() { return m.trim().clone() }
+    }
+    if process_env_model is .Some(m) {
+        if !m.trim().is_empty() { return m.trim().clone() }
+    }
+    let saved_p = to_ascii_lower(saved_provider.trim())
+    let eff_p = to_ascii_lower(effective_provider.trim())
+    if !saved_model.trim().is_empty() && (saved_p.is_empty() || saved_p == eff_p) {
+        return saved_model.trim().clone()
+    }
+    if dotenv_model is .Some(m) {
+        let dm = m.trim()
+        if !dm.is_empty() {
+            let dp = match dotenv_provider {
+                .Some(v) => to_ascii_lower(v.trim()),
+                .None => "",
+            }
+            if dp.is_empty() || dp == eff_p {
+                return dm.clone()
+            }
+        }
+    }
+    default_model.clone()
+}
+
+/// Persist the selected provider/model into both ~/.radsim/settings.json and
+/// ~/.radsim/.env (preserving API keys) so the choice survives every restart.
+pub fn persist_provider_model_selection_at(config_dir: str, provider: Provider, model: str) -> bool needs { std.sys.Fs } {
+    let pstr = provider.as_str()
+    let ok_settings = update_settings_json_at(config_dir, [
+        JsonFieldPair { key: "last_provider", raw_value: json_quote(pstr) },
+        JsonFieldPair { key: "last_model", raw_value: json_quote(model) },
+    ])
+    let existing = read_dotenv_at(config_dir)
+    let key = match existing.get_cloned(provider_env_var_name(pstr)) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let ok_env = write_env_file_at(config_dir, pstr, model, key)
+    ok_settings || ok_env
+}
+
+pub fn persist_provider_model_selection(provider: Provider, model: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if radsim_config_dir() is .Some(dir) {
+        return persist_provider_model_selection_at(dir, provider, model)
+    }
+    false
+}
+
 pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } {
     let dotenv = load_radsim_dotenv()
     let saved_provider = load_settings_string("last_provider", "")
     let saved_model = load_settings_string("last_model", "")
 
-    // Provider resolution: CLI > RADSIM_PROVIDER > saved settings > OpenRouter
-    let prov_str = if cli.provider is .Some(p) {
-        p.clone()
-    } else if lookup_env_or_dotenv("RADSIM_PROVIDER", dotenv) is .Some(p) {
-        p
-    } else if !saved_provider.is_empty() {
-        saved_provider.clone()
-    } else {
-        "openrouter"
-    }
-    let provider = provider_from_str(prov_str) ?? .OpenRouter
+    // Provider resolution: CLI > process env > saved settings > dotenv > OpenRouter
+    let prov_str = resolve_provider_preference(
+        cli.provider.clone(),
+        lookup_process_env("RADSIM_PROVIDER"),
+        saved_provider.clone(),
+        dotenv_nonempty(dotenv, "RADSIM_PROVIDER"),
+    )
+    let provider = provider_from_str(prov_str.clone()) ?? .OpenRouter
 
-    // Model resolution: CLI > RADSIM_MODEL > saved settings (same provider) > provider default
-    let model = if cli.model is .Some(m) {
-        m.clone()
-    } else if lookup_env_or_dotenv("RADSIM_MODEL", dotenv) is .Some(m) {
-        m
-    } else if !saved_model.is_empty() && (saved_provider.is_empty() || saved_provider == prov_str) {
-        saved_model
-    } else {
-        default_model_for(provider)
-    }
+    // Model resolution: CLI > process env > saved settings (matching provider) > dotenv > default
+    let model = resolve_model_preference(
+        cli.model.clone(),
+        lookup_process_env("RADSIM_MODEL"),
+        saved_provider.clone(),
+        saved_model.clone(),
+        dotenv_nonempty(dotenv, "RADSIM_PROVIDER"),
+        dotenv_nonempty(dotenv, "RADSIM_MODEL"),
+        prov_str.clone(),
+        default_model_for(provider),
+    )
 
     // API key resolution: CLI > RADSIM_API_KEY > provider-specific env var > ~/.radsim/.env
     let api_key = if cli.api_key is .Some(k) {

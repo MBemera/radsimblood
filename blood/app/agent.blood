@@ -50,12 +50,7 @@ pub fn apply_config_switch(
         }
         sess.tools_json = build_tools_json(p == .Claude)
         sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
-        if radsim_config_dir() is .Some(dir) {
-            let _ok = update_settings_json_at(dir, [
-                JsonFieldPair { key: "last_provider", raw_value: json_quote(p.as_str()) },
-                JsonFieldPair { key: "last_model", raw_value: json_quote(sess.cfg.model.clone()) },
-            ])
-        }
+        let _persisted = persist_provider_model_selection(p, sess.cfg.model.clone())
         return true
     }
     false
@@ -223,12 +218,28 @@ pub fn run_agent_turn(
 }
 
 priv fn persist_model_selection(provider: Provider, model: str) needs { std.sys.Env, std.sys.Fs } {
-    if radsim_config_dir() is .Some(dir) {
-        let _ok = update_settings_json_at(dir, [
-            JsonFieldPair { key: "last_provider", raw_value: json_quote(provider.as_str()) },
-            JsonFieldPair { key: "last_model", raw_value: json_quote(model) },
-        ])
+    let _ok = persist_provider_model_selection(provider, model)
+}
+
+/// Resolve an OpenRouter model query (full ID, substring, or name) against the
+/// cached/live OpenRouter catalog; falls back to the typed value.
+priv fn resolve_openrouter_choice(query: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let typed = query.trim()
+    let base = resolve_base_url_for_provider(.OpenRouter)
+    let key = resolve_api_key_for_provider(.OpenRouter)
+    let cached = load_openrouter_models_cache()
+    if !cached.is_empty() {
+        if find_openrouter_model(cached, typed) is .Some(m) {
+            return m.id
+        }
     }
+    let live = refresh_openrouter_models(base, key)
+    if !live.is_empty() {
+        if find_openrouter_model(live, typed) is .Some(m) {
+            return m.id
+        }
+    }
+    typed.clone()
 }
 
 priv fn parse_provider_name(raw: str) -> Option<Provider> {
@@ -240,7 +251,58 @@ priv fn parse_provider_name(raw: str) -> Option<Provider> {
     .None
 }
 
-priv fn choose_model_for_provider(provider: Provider) -> Option<str> needs { std.sys.Stdio } {
+priv fn choose_model_for_provider(provider: Provider) -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if provider == .OpenRouter {
+        let base = resolve_base_url_for_provider(.OpenRouter)
+        let key = resolve_api_key_for_provider(.OpenRouter)
+        let live = refresh_openrouter_models(base, key)
+        let catalog: Vec<ModelEntry> = if !live.is_empty() {
+            live
+        } else {
+            let fallback: Vec<ModelEntry> = []
+            for m in model_catalog() {
+                if m.provider == "openrouter" {
+                    fallback.push(ModelEntry { provider: "openrouter", id: m.id.clone(), label: m.label.clone() })
+                }
+            }
+            fallback
+        }
+        if catalog.is_empty() { return .None }
+        write_stdout("  OpenRouter live catalog: ${catalog.len()} models (checked from OpenRouter and cached).\n")
+        write_stdout("  Search OpenRouter (blank for first 20, 'q' to cancel): ")
+        let qline = read_stdin_line()
+        let q = qline.trim()
+        if to_ascii_lower(q) == "q" { return .None }
+        let matches = filter_openrouter_models(catalog.clone(), q)
+        if matches.is_empty() {
+            write_stdout("  No OpenRouter models matched '${q}'.\n")
+            return .None
+        }
+        let limit: u64 = if q.is_empty() { 20 } else { 30 }
+        let show: u64 = if matches.len() < limit { matches.len() } else { limit }
+        for i in 0..show {
+            write_stdout("    ${i + 1}. ${matches[i].label}  \x1b[2m(${matches[i].id})\x1b[0m\n")
+        }
+        if matches.len() > show {
+            write_stdout("    ... ${matches.len() - show} more; refine your search to narrow.\n")
+        }
+        write_stdout("  Enter number or full model ID (blank to cancel): ")
+        let line = read_stdin_line()
+        let trimmed = line.trim()
+        if trimmed.is_empty() { return .None }
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(n) {
+            if n >= 1 && n <= show {
+                return .Some(matches[n - 1].id.clone())
+            }
+            write_stdout("  Invalid model number.\n")
+            return .None
+        }
+        return .Some(trimmed.clone())
+    }
+
     let ids: Vec<str> = []
     let labels: Vec<str> = []
     if provider == .RunPod {
@@ -440,7 +502,7 @@ pub fn render_slash_help_at(topic: str, commands_file: str) -> str needs { std.s
 
     titles.push("Providers, models & auth")
     bodies.push("""
-    /model [ID], /models       Pick or switch the active model
+    /model [ID], /models [search|refresh]  Pick, search, refresh or switch the active model
     /provider [NAME], /switch, /swap  Switch provider (openrouter, openai, claude, runpod) and model
     /login [provider]          Store/update a provider API key in ~/.radsim/.env
     /logout [provider]         Remove a provider API key from ~/.radsim/.env
@@ -577,19 +639,46 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     }
 
     if cmd == "/model" || cmd == "/models" {
-        if rest.is_empty() {
+        let rest_trim = rest.trim()
+        let rest_lower = to_ascii_lower(rest_trim)
+        if cmd == "/models" && (rest_lower == "refresh" || rest_lower == "sync" || rest_lower == "update" || rest_lower.starts_with("refresh ") || rest_lower.starts_with("sync ") || rest_lower.starts_with("update ")) {
+            let filter = if rest_trim.len() > 8 && (rest_lower.starts_with("refresh ") || rest_lower.starts_with("update ")) {
+                rest_trim[8..].trim().clone()
+            } else if rest_trim.len() > 5 && rest_lower.starts_with("sync ") {
+                rest_trim[5..].trim().clone()
+            } else {
+                ""
+            }
+            let base = resolve_base_url_for_provider(.OpenRouter)
+            let key = resolve_api_key_for_provider(.OpenRouter)
+            let live = refresh_openrouter_models(base, key)
+            if live.is_empty() {
+                write_stdout("  \x1b[31m✗\x1b[0m Could not fetch OpenRouter models and no cached catalog exists.\n")
+            } else {
+                write_stdout("  \x1b[32m✓\x1b[0m ${format_openrouter_models_count(live.clone())}")
+                write_stdout("  Cached at ${openrouter_models_cache_path()}\n")
+                write_stdout(format_openrouter_models_list(live, filter, 20))
+            }
+            return true
+        }
+        if rest_trim.is_empty() {
             write_stdout("  Active: ${sess.cfg.provider.as_str()} / \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m\n")
             if choose_model_for_provider(sess.cfg.provider) is .Some(m) {
                 sess.cfg.model = m
                 persist_model_selection(sess.cfg.provider, sess.cfg.model)
-                write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m\n")
+                write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m (saved for next sessions)\n")
             } else {
                 write_stdout("  Model unchanged.\n")
             }
         } else {
-            sess.cfg.model = rest.clone()
+            let chosen = if sess.cfg.provider == .OpenRouter {
+                resolve_openrouter_choice(rest_trim)
+            } else {
+                rest_trim.clone()
+            }
+            sess.cfg.model = chosen
             persist_model_selection(sess.cfg.provider, sess.cfg.model)
-            write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m\n")
+            write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[38;2;225;29;72m${sess.cfg.model}\x1b[0m (saved for next sessions)\n")
         }
         return true
     }

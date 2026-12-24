@@ -24,6 +24,42 @@ pub fn main() -> u8 {
         }
 
         if cli.list_models is .Some(query) {
+            let prov_filter = match cli.provider {
+                .Some(p) => to_ascii_lower(p.trim()),
+                .None => "",
+            }
+            let printed_live = false
+            if prov_filter.is_empty() || prov_filter == "openrouter" {
+                let key = match cli.api_key {
+                    .Some(k) => k.clone(),
+                    .None => resolve_api_key_for_provider(.OpenRouter),
+                }
+                let live = refresh_openrouter_models(resolve_base_url_for_provider(.OpenRouter), key)
+                if !live.is_empty() {
+                    let header = "OpenRouter live models from OpenRouter API (${live.len()} total, cached at ${openrouter_models_cache_path()}):\n"
+                    let body = format_openrouter_models_list(live, query.clone(), 25)
+                    try { std.sys.Stdio.write_out("$header$body")? } catch { std.sys.IoError { .. } => () }
+                    printed_live = true
+                }
+            }
+            if prov_filter == "openrouter" {
+                if !printed_live {
+                    let txt = format_model_list(query, cli.provider)
+                    try { std.sys.Stdio.write_out(txt)? } catch { std.sys.IoError { .. } => () }
+                }
+                return 0
+            }
+            if prov_filter.is_empty() {
+                let non = format_non_openrouter_static(query.clone())
+                if !non.is_empty() {
+                    try { std.sys.Stdio.write_out("\nOther providers (static catalog):\n$non")? } catch { std.sys.IoError { .. } => () }
+                }
+                if !printed_live && non.is_empty() {
+                    let txt = format_model_list(query, cli.provider)
+                    try { std.sys.Stdio.write_out(txt)? } catch { std.sys.IoError { .. } => () }
+                }
+                return 0
+            }
             let txt = format_model_list(query, cli.provider)
             try { std.sys.Stdio.write_out(txt)? } catch { std.sys.IoError { .. } => () }
             return 0

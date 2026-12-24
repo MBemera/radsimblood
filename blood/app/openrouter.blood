@@ -1,0 +1,239 @@
+namespace radsim_blood
+
+// ── Live OpenRouter model catalog ───────────────────────────────────────────
+// Checks https://openrouter.ai/api/v1/models directly, caches the live list in
+// ~/.radsim/openrouter_models.json, and filters it for the /models picker and
+// --list-models. Chosen models are persisted by config.blood into settings.json
+// and ~/.radsim/.env so the selection survives restarts.
+
+const OPENROUTER_CACHE_VERSION: u64 = 1
+
+pub fn openrouter_models_url(base_url: str) -> str {
+    let base = base_url.trim()
+    let trimmed = if base.ends_with("/") && base.len() > 1 {
+        base[0..base.len() - 1].clone()
+    } else {
+        base.clone()
+    }
+    "${trimmed}/models"
+}
+
+pub fn build_openrouter_models_curl_argv(base_url: str, api_key: str) -> Vec<str> {
+    let url = openrouter_models_url(base_url)
+    let args: Vec<str> = ["-fsS", "--max-time", "15"]
+    if !api_key.trim().is_empty() {
+        args.push("-H")
+        args.push("Authorization: Bearer ${api_key.trim()}")
+    }
+    args.push("-H")
+    args.push("HTTP-Referer: https://github.com/MBemera/Radsim")
+    args.push("-H")
+    args.push("X-Title: RadSim Blood")
+    args.push(move url)
+    args
+}
+
+/// Parse OpenRouter /models JSON: {"data":[{"id":"...","name":"..."}, ...]}.
+pub fn parse_openrouter_models_json(raw: str) -> Vec<ModelEntry> {
+    let models: Vec<ModelEntry> = []
+    if raw.trim().is_empty() { return models }
+    let cur = std.json.Cursor.new(raw)
+    let data_opt = cur.opt_field("data") catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = data_opt else { return models }
+    loop {
+        let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        let id = elem.str_or("id", "") catch { std.json.Bad { .. } => "" }
+        if id.trim().is_empty() { continue }
+        let name = elem.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        let label = if name.trim().is_empty() { id.clone() } else { name }
+        models.push(ModelEntry { provider: "openrouter", id: id.trim().clone(), label: label })
+    }
+    models
+}
+
+pub fn openrouter_models_cache_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("RADSIM_OPENROUTER_MODELS_FILE") is .Some(p) {
+        if !p.trim().is_empty() { return p.trim().clone() }
+    }
+    if radsim_config_dir() is .Some(dir) {
+        return std.path.join(dir, "openrouter_models.json")
+    }
+    ".radsim_openrouter_models.json"
+}
+
+pub fn encode_openrouter_models_json(models: [ModelEntry]) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024 + models.len() * 96)
+    b.push_str("{\"version\":${OPENROUTER_CACHE_VERSION},\"models\":[")
+    for i in 0..models.len() {
+        if i > 0 { b.push_str(",") }
+        let m = models[i]
+        b.push_str("{\"id\":")
+        std.json.push_str(mut b, m.id)
+        b.push_str(",\"label\":")
+        std.json.push_str(mut b, m.label)
+        b.push_str("}")
+    }
+    b.push_str("]}\n")
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn decode_openrouter_models_json(raw: str) -> Vec<ModelEntry> {
+    let models: Vec<ModelEntry> = []
+    if raw.trim().is_empty() { return models }
+    let cur = std.json.Cursor.new(raw)
+    let arr_opt = cur.opt_field("models") catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr) {
+        loop {
+            let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(elem) = elem_opt else { break }
+            let id = elem.str_or("id", "") catch { std.json.Bad { .. } => "" }
+            if id.trim().is_empty() { continue }
+            let label = elem.str_or("label", "") catch { std.json.Bad { .. } => "" }
+            let use_label = if label.trim().is_empty() { id.clone() } else { label }
+            models.push(ModelEntry { provider: "openrouter", id: id.trim().clone(), label: use_label })
+        }
+    }
+    models
+}
+
+/// Format static non-OpenRouter providers (OpenAI/Claude/RunPod) for --list-models.
+pub fn format_non_openrouter_static(filter: str) -> str {
+    let q = to_ascii_lower(filter.trim())
+    let out = ""
+    let count: u64 = 0
+    for m in model_catalog() {
+        if m.provider == "openrouter" { continue }
+        let match_q = q.is_empty()
+            || to_ascii_lower(m.id).contains(q)
+            || to_ascii_lower(m.label).contains(q)
+            || to_ascii_lower(m.provider).contains(q)
+        if match_q {
+            out.push("  [${m.provider}] ${m.id} — ${m.label}\n")
+            count += 1
+        }
+    }
+    if count == 0 && !q.is_empty() {
+        return ""
+    }
+    out
+}
+
+pub fn save_openrouter_models_cache_at(path: str, models: [ModelEntry]) -> bool needs { std.sys.Fs } {
+    if models.is_empty() { return false }
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        NotFound { .. } => "",
+    }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+    }
+    let content = encode_openrouter_models_json(models)
+    if content.is_empty() { return false }
+    try { std.sys.write_text(path, content)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn load_openrouter_models_cache_at(path: str) -> Vec<ModelEntry> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if raw.trim().is_empty() { return [] }
+    decode_openrouter_models_json(raw)
+}
+
+pub fn save_openrouter_models_cache(models: [ModelEntry]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    save_openrouter_models_cache_at(openrouter_models_cache_path(), models)
+}
+
+pub fn load_openrouter_models_cache() -> Vec<ModelEntry> needs { std.sys.Env, std.sys.Fs } {
+    load_openrouter_models_cache_at(openrouter_models_cache_path())
+}
+
+/// Fetch the live OpenRouter model list with curl (public endpoint; API key optional).
+pub fn fetch_openrouter_models_live(base_url: str, api_key: str) -> Vec<ModelEntry> needs { std.sys.Process } {
+    let url_base = if base_url.trim().is_empty() { OPENROUTER_BASE_URL } else { base_url }
+    let argv = build_openrouter_models_curl_argv(url_base, api_key)
+    let res = run_cmd_capture("curl", argv, "", 25)
+    if !res.ok { return [] }
+    parse_openrouter_models_json(res.output)
+}
+
+/// Fetch live models from OpenRouter and store them in the local cache. Falls
+/// back to the last cached list when the network/API is unavailable.
+pub fn refresh_openrouter_models(base_url: str, api_key: str) -> Vec<ModelEntry> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let live = fetch_openrouter_models_live(base_url, api_key)
+    if !live.is_empty() {
+        let _ok = save_openrouter_models_cache(live.clone())
+        return live
+    }
+    load_openrouter_models_cache()
+}
+
+pub fn filter_openrouter_models(models: [ModelEntry], query: str) -> Vec<ModelEntry> {
+    let q = to_ascii_lower(query.trim())
+    let out: Vec<ModelEntry> = []
+    for m in models {
+        if q.is_empty()
+            || to_ascii_lower(m.id).contains(q)
+            || to_ascii_lower(m.label).contains(q)
+        {
+            out.push(ModelEntry { provider: "openrouter", id: m.id.clone(), label: m.label.clone() })
+        }
+    }
+    out
+}
+
+/// Find the best OpenRouter match for a query, or an exact ID when present.
+pub fn find_openrouter_model(models: [ModelEntry], query: str) -> Option<ModelEntry> {
+    let q = to_ascii_lower(query.trim())
+    if q.is_empty() { return .None }
+    for m in models {
+        if to_ascii_lower(m.id) == q {
+            return .Some(ModelEntry { provider: "openrouter", id: m.id.clone(), label: m.label.clone() })
+        }
+    }
+    let matches = filter_openrouter_models(models, query)
+    if matches.len() == 1 {
+        return .Some(matches[0].clone())
+    }
+    if !matches.is_empty() {
+        return .Some(matches[0].clone())
+    }
+    .None
+}
+
+pub fn format_openrouter_models_list(models: [ModelEntry], query: str, max_items: u64) -> str {
+    let matches = filter_openrouter_models(models, query)
+    if matches.is_empty() {
+        if query.trim().is_empty() {
+            return "  (no live OpenRouter models cached; try /models refresh)\n"
+        }
+        return "  (no OpenRouter models matched \"${query.trim()}\")\n"
+    }
+    let shown: u64 = 0
+    let out = ""
+    for m in matches {
+        if max_items > 0 && shown >= max_items {
+            let remaining = matches.len() - shown
+            out.push("  ... $remaining more — refine your search or raise the limit\n")
+            break
+        }
+        out.push("  [openrouter] ${m.id} — ${m.label}\n")
+        shown += 1
+    }
+    out
+}
+
+pub fn format_openrouter_models_count(models: [ModelEntry]) -> str {
+    if models.is_empty() {
+        return "No OpenRouter models available (live fetch failed and no cache yet).\n"
+    }
+    let with_free: u64 = 0
+    for m in models {
+        if to_ascii_lower(m.id).contains(":free") { with_free += 1 }
+    }
+    "OpenRouter live catalog: ${models.len()} models ($with_free free variants).\n"
+}
