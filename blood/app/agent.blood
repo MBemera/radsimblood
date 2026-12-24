@@ -89,7 +89,7 @@ pub fn run_agent_turn(
         if !sess.cfg.quiet {
             // Custom RadSim display font header: agent voice is visually distinct
             // from the plain system font the user types in chat.
-            write_stdout("${render_agent_header(sess.cfg.provider.as_str(), sess.cfg.model, truecolor_enabled())}\n")
+            write_stdout("${render_agent_wordmark(sess.cfg.provider.as_str(), sess.cfg.model, truecolor_enabled())}\n")
         }
     }
 
@@ -167,7 +167,10 @@ pub fn run_agent_turn(
 
         if resp.tool_calls.is_empty() {
             if !resp.text.is_empty() && !resp.streamed {
+                let agent_style = !print_mode && std.sys.Stdio.is_tty(1)
+                if agent_style { write_stdout("\x1b[38;2;254;205;211m") }
                 write_stdout(resp.text)
+                if agent_style { write_stdout("\x1b[0m") }
                 if !resp.text.ends_with("\n") {
                     write_stdout("\n")
                 }
