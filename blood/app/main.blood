@@ -1,7 +1,10 @@
 namespace radsim_blood
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(reactor_cfg) } {
         let raw_args = std.os.args()
         let cli = parse_cli_args(raw_args)
 

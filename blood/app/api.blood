@@ -26,6 +26,7 @@ pub struct ApiResponse {
     pub usage: Usage = Usage {}
     pub stop_reason: str = ""
     pub error: Option<str> = .None
+    pub streamed: bool = false
 }
 
 /// Build an OpenAI-compatible /chat/completions request JSON body
@@ -663,13 +664,130 @@ priv fn trim_trailing_slash(u: str) -> str {
     }
 }
 
+priv struct StreamDisplay {
+    pub reasoning_started: bool = false
+    pub text_started: bool = false
+    pub spinner_cleared: bool = false
+    pub any_output: bool = false
+}
+
+priv fn stream_write(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn stream_clear_spinner(mut d: StreamDisplay) needs { std.sys.Stdio } {
+    if !d.spinner_cleared {
+        stream_write("\r\x1b[2K")
+        d.spinner_cleared = true
+    }
+}
+
+priv fn display_reasoning_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    stream_clear_spinner(mut d)
+    if !d.reasoning_started {
+        if d.text_started {
+            stream_write("\n")
+            d.text_started = false
+        }
+        stream_write("  \x1b[2m")
+        d.reasoning_started = true
+    }
+    stream_write(text)
+    d.any_output = true
+}
+
+priv fn display_text_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    stream_clear_spinner(mut d)
+    if d.reasoning_started {
+        stream_write("\x1b[0m\n")
+        d.reasoning_started = false
+    }
+    stream_write(text)
+    d.text_started = true
+    d.any_output = true
+}
+
+priv fn finish_stream_display(mut d: StreamDisplay, final_text: str) needs { std.sys.Stdio } {
+    stream_clear_spinner(mut d)
+    if d.reasoning_started {
+        stream_write("\x1b[0m\n")
+        d.reasoning_started = false
+    }
+    if d.text_started {
+        if !final_text.ends_with("\n") {
+            stream_write("\n")
+        }
+        d.text_started = false
+    }
+}
+
+/// Render one SSE event's reasoning/text deltas immediately while the full body is still arriving.
+priv fn display_sse_event(data: str, is_anthropic: bool, mut d: StreamDisplay) needs { std.sys.Stdio } {
+    let payload = data.trim()
+    if payload.is_empty() || payload == "[DONE]" { return }
+    let cur = std.json.Cursor.new(payload)
+    if is_anthropic {
+        let ev_type = cur.str_or("type", "") catch { std.json.Bad { .. } => "" }
+        if ev_type == "content_block_delta" {
+            if (cur.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
+                let dt = delta.str_or("type", "") catch { std.json.Bad { .. } => "" }
+                if dt == "text_delta" {
+                    let t = delta.str_or("text", "") catch { std.json.Bad { .. } => "" }
+                    display_text_chunk(t, mut d)
+                } else if dt == "thinking_delta" {
+                    let t = delta.str_or("thinking", delta.str_or("text", "{}").clone()) catch { std.json.Bad { .. } => "" }
+                    if !t.is_empty() && t != "{}" {
+                        display_reasoning_chunk(t, mut d)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if (cur.opt_field("choices") catch { std.json.Bad { .. } => .None }) is .Some(choices) {
+        if (choices.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(choice) {
+            if (choice.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
+                let r1 = delta.str_or("reasoning", "") catch { std.json.Bad { .. } => "" }
+                if !r1.is_empty() { display_reasoning_chunk(r1, mut d) }
+                let r2 = delta.str_or("reasoning_content", "") catch { std.json.Bad { .. } => "" }
+                if !r2.is_empty() { display_reasoning_chunk(r2, mut d) }
+                if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds) {
+                    loop (r: u64 = 0) {
+                        let elem_opt = rds.next_elem() catch { std.json.Bad { .. } => .None }
+                        let .Some(rd_elem) = elem_opt else { break }
+                        let rt = rd_elem.str_or("text", "") catch { std.json.Bad { .. } => "" }
+                        if !rt.is_empty() {
+                            display_reasoning_chunk(rt, mut d)
+                        } else {
+                            let rs = rd_elem.str_or("summary", "") catch { std.json.Bad { .. } => "" }
+                            if !rs.is_empty() { display_reasoning_chunk(rs, mut d) }
+                        }
+                        continue(r + 1)
+                    }
+                }
+                let chunk = delta.str_or("content", "") catch { std.json.Bad { .. } => "" }
+                if !chunk.is_empty() { display_text_chunk(chunk, mut d) }
+            }
+        }
+    }
+}
+
+pub struct StreamResult {
+    pub status: u16 = 0
+    pub body: str = ""
+}
+
 /// Send a chat completion request to the configured provider using Blood's pure-Blood http client.
 pub fn send_chat_request(
     cfg: Config,
     system_prompt: str,
     messages: [ChatMessage],
     tools_json: str,
-) -> ApiResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    display: bool,
+) -> ApiResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, http.Client } {
     let is_anthropic = cfg.provider == .Claude
     let base = trim_trailing_slash(cfg.base_url)
     let url = if is_anthropic { "$base/messages" } else { "$base/chat/completions" }
@@ -721,6 +839,69 @@ pub fn send_chat_request(
     let fetch_cfg = http.ClientFetchConfig {
         allow_http: allow_local,
         allow_private_ips: allow_local,
+    }
+
+    if cfg.stream && display {
+        let disp = StreamDisplay {}
+        let stream_res: Result<StreamResult, http.ClientError> =
+            provide { http.Client.Retry(retry_cfg) } {
+                try {
+                    let opened = http.Client.open(req_res.with_timeout(timeout))?
+                    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+                    defer http.Client.close_body_quiet(move body)
+                    let full = std.bytes.Bytes.with_capacity(8192)
+                    let parser = http.SseParser.new()
+                    let done = false
+                    while !done {
+                        let chunk = http.Client.read_body(mut body, 8192)?
+                        if !chunk.data.is_empty() {
+                            full.push_bytes(chunk.data.view_of())
+                            let at: u64 = 0
+                            loop {
+                                let ev_opt = try { parser.step(chunk.data.view_of(), mut at)? } catch {
+                                    http.BadReply { .. } => .None,
+                                }
+                                let .Some(ev) = ev_opt else { break }
+                                display_sse_event(ev.data, is_anthropic, mut disp)
+                            }
+                        }
+                        done = chunk.done
+                    }
+                    let text = full.to_str() catch { std.Malformed { .. } => "" }
+                    Result.Ok(StreamResult { status: status, body: text })
+                } catch { err => Result.Err(move err) }
+            }
+
+        match move stream_res {
+            .Err(err) => {
+                if disp.spinner_cleared || disp.any_output {
+                    finish_stream_display(mut disp, "")
+                }
+                let detail = match err {
+                    http.ClientError.Request { kind, .. } => "HTTP request failed: ${std.text.show(kind)}",
+                    http.ClientError.Response { status, .. } => "HTTP $status",
+                }
+                return ApiResponse { error: .Some(detail), streamed: disp.spinner_cleared || disp.any_output }
+            },
+            .Ok(sr) => {
+                if sr.status < 200 || sr.status >= 300 {
+                    if disp.any_output { finish_stream_display(mut disp, "") }
+                    return ApiResponse { error: .Some("HTTP ${sr.status}: ${sr.body}"), streamed: disp.any_output }
+                }
+                let is_sse = sr.body.contains("data:") || sr.body.contains("event:")
+                if !is_sse {
+                    if is_anthropic {
+                        return parse_anthropic_response(sr.body)
+                    } else {
+                        return parse_openai_response(sr.body)
+                    }
+                }
+                let resp = if is_anthropic { parse_anthropic_sse(sr.body) } else { parse_openai_sse(sr.body) }
+                finish_stream_display(mut disp, resp.text)
+                resp.streamed = true
+                return resp
+            },
+        }
     }
 
     let http_resp = provide { http.DnsLookup, http.ClientFetch(fetch_cfg), http.Client.Retry(retry_cfg) } {

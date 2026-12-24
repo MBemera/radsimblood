@@ -374,24 +374,73 @@ priv fn lookup_env_or_dotenv(name: str, dotenv: Map<str, str>) -> Option<str> ne
     .None
 }
 
+/// Read a string field from ~/.radsim/settings.json when present.
+pub fn load_settings_string(key: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let p = std.path.join(std.path.join(home, ".radsim"), "settings.json")
+            let text = try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            if !text.trim().is_empty() {
+                let cur = std.json.Cursor.new(text)
+                let v = cur.str_or(key, "") catch { std.json.Bad { .. } => "" }
+                if !v.trim().is_empty() {
+                    return v
+                }
+            }
+        }
+    }
+    fallback.clone()
+}
+
+pub fn resolve_api_key_for_provider(p: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dotenv = load_radsim_dotenv()
+    if lookup_env_or_dotenv("RADSIM_API_KEY", dotenv) is .Some(k) {
+        return k
+    }
+    if lookup_env_or_dotenv(provider_env_var(p), dotenv) is .Some(k) {
+        return k
+    }
+    ""
+}
+
+pub fn resolve_base_url_for_provider(p: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dotenv = load_radsim_dotenv()
+    if lookup_env_or_dotenv("RADSIM_BASE_URL", dotenv) is .Some(u) {
+        return u
+    }
+    if p == .RunPod && lookup_env_or_dotenv("RUNPOD_BASE_URL", dotenv) is .Some(u) {
+        return u
+    }
+    default_base_url_for(p)
+}
+
 pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } {
     let dotenv = load_radsim_dotenv()
+    let saved_provider = load_settings_string("last_provider", "")
+    let saved_model = load_settings_string("last_model", "")
 
-    // Provider resolution: CLI > RADSIM_PROVIDER > OpenRouter
+    // Provider resolution: CLI > RADSIM_PROVIDER > saved settings > OpenRouter
     let prov_str = if cli.provider is .Some(p) {
         p.clone()
     } else if lookup_env_or_dotenv("RADSIM_PROVIDER", dotenv) is .Some(p) {
         p
+    } else if !saved_provider.is_empty() {
+        saved_provider.clone()
     } else {
         "openrouter"
     }
     let provider = provider_from_str(prov_str) ?? .OpenRouter
 
-    // Model resolution: CLI > RADSIM_MODEL > provider default
+    // Model resolution: CLI > RADSIM_MODEL > saved settings (same provider) > provider default
     let model = if cli.model is .Some(m) {
         m.clone()
     } else if lookup_env_or_dotenv("RADSIM_MODEL", dotenv) is .Some(m) {
         m
+    } else if !saved_model.is_empty() && (saved_provider.is_empty() || saved_provider == prov_str) {
+        saved_model
     } else {
         default_model_for(provider)
     }
@@ -399,22 +448,12 @@ pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } 
     // API key resolution: CLI > RADSIM_API_KEY > provider-specific env var > ~/.radsim/.env
     let api_key = if cli.api_key is .Some(k) {
         k.clone()
-    } else if lookup_env_or_dotenv("RADSIM_API_KEY", dotenv) is .Some(k) {
-        k
-    } else if lookup_env_or_dotenv(provider_env_var(provider), dotenv) is .Some(k) {
-        k
     } else {
-        ""
+        resolve_api_key_for_provider(provider)
     }
 
     // Base URL resolution: RADSIM_BASE_URL > RUNPOD_BASE_URL (for runpod) > provider default
-    let base_url = if lookup_env_or_dotenv("RADSIM_BASE_URL", dotenv) is .Some(u) {
-        u
-    } else if provider == .RunPod && lookup_env_or_dotenv("RUNPOD_BASE_URL", dotenv) is .Some(u) {
-        u
-    } else {
-        default_base_url_for(provider)
-    }
+    let base_url = resolve_base_url_for_provider(provider)
 
     Config {
         provider: provider,

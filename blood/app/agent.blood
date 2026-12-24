@@ -24,7 +24,7 @@ pub fn run_agent_turn(
     mut sess: AgentSession,
     user_input: str,
     print_mode: bool,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client } {
     sess.messages.push(ChatMessage { role: "user", content: user_input.clone() })
 
     let step: u64 = 0
@@ -34,14 +34,14 @@ pub fn run_agent_turn(
             write_stdout("  $spin \x1b[2mthinking (${sess.cfg.model})...\x1b[0m\r")
         }
 
-        let resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages, sess.tools_json)
+        let resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages, sess.tools_json, !print_mode)
         sess.api_calls += 1
         if resp.error is .Some(_) && resp.stop_reason == "error" {
-            resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages, sess.tools_json)
+            resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages, sess.tools_json, !print_mode)
             sess.api_calls += 1
         }
 
-        if !print_mode && !sess.cfg.quiet {
+        if !print_mode && !sess.cfg.quiet && !resp.streamed {
             write_stdout("\x1b[2K\r")
         }
 
@@ -66,7 +66,7 @@ pub fn run_agent_turn(
         })
 
         if resp.tool_calls.is_empty() {
-            if !resp.text.is_empty() {
+            if !resp.text.is_empty() && !resp.streamed {
                 write_stdout(resp.text)
                 if !resp.text.ends_with("\n") {
                     write_stdout("\n")
@@ -79,7 +79,7 @@ pub fn run_agent_turn(
         }
 
         // Print any intermediate assistant commentary before tool execution
-        if !resp.text.is_empty() && !print_mode {
+        if !resp.text.is_empty() && !print_mode && !resp.streamed {
             write_stdout("${resp.text}\n")
         }
 
@@ -127,6 +127,63 @@ pub fn run_agent_turn(
     false
 }
 
+priv fn persist_model_selection(provider: Provider, model: str) needs { std.sys.Env, std.sys.Fs } {
+    if radsim_config_dir() is .Some(dir) {
+        let _ok = update_settings_json_at(dir, [
+            JsonFieldPair { key: "last_provider", raw_value: json_quote(provider.as_str()) },
+            JsonFieldPair { key: "last_model", raw_value: json_quote(model) },
+        ])
+    }
+}
+
+priv fn parse_provider_name(raw: str) -> Option<Provider> {
+    let l = to_ascii_lower(raw.trim())
+    if l == "1" || l == "openrouter" { return .Some(.OpenRouter) }
+    if l == "2" || l == "openai" || l == "gpt" { return .Some(.OpenAi) }
+    if l == "3" || l == "claude" || l == "anthropic" { return .Some(.Claude) }
+    if l == "4" || l == "runpod" || l == "vllm" || l == "local" { return .Some(.RunPod) }
+    .None
+}
+
+priv fn choose_model_for_provider(provider: Provider) -> Option<str> needs { std.sys.Stdio } {
+    let ids: Vec<str> = []
+    let labels: Vec<str> = []
+    if provider == .RunPod {
+        for m in model_catalog() {
+            if m.provider == "runpod" {
+                ids.push(m.id.clone())
+                labels.push(m.label.clone())
+            }
+        }
+    } else {
+        let models = setup_models_for_provider(provider.as_str())
+        for m in models {
+            ids.push(m.id.clone())
+            labels.push(m.label.clone())
+        }
+    }
+    if ids.is_empty() { return .None }
+    write_stdout("  Select model for ${provider.as_str()}:\n")
+    for i in 0..ids.len() {
+        write_stdout("    ${i + 1}. ${labels[i]}  \x1b[2m(${ids[i]})\x1b[0m\n")
+    }
+    write_stdout("  Enter number or model ID (blank to cancel): ")
+    let line = read_stdin_line()
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(n) {
+        if n >= 1 && n <= ids.len() {
+            return .Some(ids[n - 1].clone())
+        }
+        write_stdout("  Invalid model number.\n")
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
 /// Handle interactive slash commands. Returns `false` to exit the REPL.
 pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let trimmed = line.trim()
@@ -151,7 +208,8 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         write_stdout("""
   Slash commands:
     /help              Show this help
-    /model [ID]        Show or switch active model
+    /model [ID]        Pick or switch the active model
+    /provider [NAME]   Switch provider (openrouter, openai, claude, runpod) and model
     /tools             List available tools
     /cost, /usage      Show token usage meter & sparkline
     /tasks             Show live task panel
@@ -194,13 +252,54 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         return true
     }
 
-    if trimmed == "/model" || trimmed.starts_with("/model ") {
-        let rest = if trimmed.len() > 6 { trimmed[6..].trim() } else { "" }
+    if trimmed == "/model" || trimmed == "/models" || trimmed.starts_with("/model ") || trimmed.starts_with("/models ") {
+        let rest = if trimmed.starts_with("/models") {
+            if trimmed.len() > 7 { trimmed[7..].trim() } else { "" }
+        } else if trimmed.len() > 6 {
+            trimmed[6..].trim()
+        } else {
+            ""
+        }
         if rest.is_empty() {
             write_stdout("  Active: ${sess.cfg.provider.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
+            if choose_model_for_provider(sess.cfg.provider) is .Some(m) {
+                sess.cfg.model = m
+                persist_model_selection(sess.cfg.provider, sess.cfg.model)
+                write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[36m${sess.cfg.model}\x1b[0m\n")
+            } else {
+                write_stdout("  Model unchanged.\n")
+            }
         } else {
-            sess.cfg.model = rest
+            sess.cfg.model = rest.clone()
+            persist_model_selection(sess.cfg.provider, sess.cfg.model)
             write_stdout("  \x1b[32m✓\x1b[0m Switched model to \x1b[36m${sess.cfg.model}\x1b[0m\n")
+        }
+        return true
+    }
+
+    if trimmed == "/provider" || trimmed.starts_with("/provider ") {
+        let rest = if trimmed.len() > 9 { trimmed[9..].trim() } else { "" }
+        let target: Option<Provider> = if !rest.is_empty() {
+            parse_provider_name(rest)
+        } else {
+            write_stdout("  Select provider:\n    1. OpenRouter (default)\n    2. OpenAI\n    3. Claude (Anthropic)\n    4. RunPod / local vLLM\n  Enter 1-4: ")
+            let line = read_stdin_line()
+            parse_provider_name(line)
+        }
+        if target is .Some(p) {
+            sess.cfg.provider = p
+            sess.cfg.api_key = resolve_api_key_for_provider(p)
+            sess.cfg.base_url = resolve_base_url_for_provider(p)
+            sess.cfg.model = default_model_for(p)
+            if choose_model_for_provider(p) is .Some(m) {
+                sess.cfg.model = m
+            }
+            sess.tools_json = build_tools_json(p == .Claude)
+            sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
+            persist_model_selection(p, sess.cfg.model)
+            write_stdout("  \x1b[32m✓\x1b[0m Switched to ${p.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
+        } else {
+            write_stdout("  Provider unchanged (use openrouter, openai, claude, or runpod).\n")
         }
         return true
     }
@@ -272,7 +371,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     true
 }
 
-pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client } {
     if sess.cfg.quiet && !sess.cfg.banner {
         print_compact_header(sess.cfg)
     } else if sess.cfg.banner {
