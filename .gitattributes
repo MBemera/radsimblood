@@ -1,0 +1,8 @@
+# GitHub has no entry for the Blood language, so it ignores every .blood file and
+# labels the repo by its helper scripts. Leave those out of the language stats.
+*.py  linguist-detectable=false
+*.js  linguist-detectable=false
+*.mjs linguist-detectable=false
+*.rs  linguist-detectable=false
+*.sh  linguist-detectable=false
+*.h   linguist-detectable=false

@@ -1,55 +1,107 @@
-# radsim-blood
+<p align="center">
+  <img src="docs/media/boot-bleed.gif" width="800" alt="Blood runs down the screen, then drains away to reveal the RadSim Sanguine artwork">
+</p>
 
-## About RadSim
+<h1 align="center">RadSim Blood</h1>
 
-[RadSim](https://github.com/MBemera/Radsim) is a coding agent that runs in your terminal. You give it a task, and it reads and edits files, runs commands, uses git, and reports back.
+<p align="center">
+  <b>A coding agent for your terminal, rewritten in Blood as one native binary.</b><br>
+  <i>blood remembers. blood learns.</i>
+</p>
 
-## The rewrite
+<p align="center">
+  <img src="https://img.shields.io/badge/written_in-Blood_0.0.19-e11d48?style=flat-square&labelColor=0a0506" alt="Written in Blood 0.0.19">
+  <img src="https://img.shields.io/badge/Python-not_needed-ff6b7a?style=flat-square&labelColor=0a0506" alt="Python not needed">
+  <img src="https://img.shields.io/badge/license-MIT-7f1d1d?style=flat-square&labelColor=0a0506" alt="MIT license">
+</p>
 
-radsim-blood is RadSim rewritten in [Blood](https://github.com/anomalyco/blood) 0.0.19 as a single native binary. It doesn't need Python installed. It keeps the same RadSim command-line, startup banner and tools.
+Give RadSim a task and it reads and edits files, runs commands, uses git, and reports back. This is [RadSim](https://github.com/MBemera/Radsim) rewritten in [Blood](https://github.com/anomalyco/blood), with a new look, its own typeface and a memory that lasts between sessions.
 
-## Stats
+## The design
 
-radsim-blood vs Python RadSim 1.8.0, same Linux x86-64 machine, live runs on `google/gemini-3.5-flash-lite` via OpenRouter.
+### It bleeds when it starts
 
-| | radsim-blood | Python RadSim |
+Glossy 3D blood runs down over whatever is in your terminal, covers the screen, then drains away to reveal the RadSim banner. It takes about 2.5 seconds and any key skips it. The 73 frames were rendered in [Baku](https://github.com/anomalyco/baku) and are drawn over your live terminal.
+
+| Setting | What you see |
+|---|---|
+| `/animations full` | The full bleed |
+| `/animations subtle` | The banner animates in place |
+| `/animations off` | The banner is just printed |
+
+The full bleed needs Ghostty, Kitty or WezTerm running locally, a window of at least 70×14, and the source checkout. Anywhere else, including tmux and SSH, you get the in-place animation.
+
+### Its own typeface: Sanguine
+
+<p align="center">
+  <img src="design/renders/sanguine-specimen.png" width="800" alt="Specimen sheet for the Sanguine typeface">
+</p>
+
+Sanguine is a faceted 5×8 display face drawn from scratch for RadSim. The agent replies in Sanguine, in blood red, while what you type stays in your normal terminal font, so you can always tell who is talking.
+
+<p align="center">
+  <img src="design/renders/sanguine-agent-font-options.png" width="800" alt="The four Sanguine agent styles: Classic, Bold, Italic and Bold Italic">
+</p>
+
+Pick a voice with `/font agent 1-4`, or use `/font agent off` for plain text. If replies still look plain, restart your terminal so it loads the font; `/font` tells you why. Use `/copy` to copy a reply as normal text.
+
+The font is also available on its own at [MBemera/sanguine](https://github.com/MBemera/sanguine).
+
+### The Blood Wraith
+
+<p align="center">
+  <img src="design/baku-blood-wraith.png" width="420" alt="The Blood Wraith, a faceted hooded figure with glowing, bleeding eyes">
+</p>
+
+RadSim's mascot. The terminal version is drawn by Blood code, and you can export it:
+
+```sh
+radsim-blood --render-logo wraith.svg
+```
+
+The same palette runs through the blood-pump spinner, progress bars, token meters, task panel and coloured diffs.
+
+## Small and fast
+
+| | RadSim Blood | Python RadSim 1.8.0 |
 |---|---|---|
 | Cold start (`--help`) | 2.69 ms | 82.17 ms |
 | Idle RAM | 3.4 MB | 74.6 MB |
-| Install size | 2.64 MB | 70.3 MB |
+| Install size | 4.3 MB | 70.3 MB |
 | Live OpenRouter chat | 1.60 s | 3.87 s |
 | Live multi-tool run | 6.52 s | 6.44 s |
-| Live runs completed | 3/3 | 3/3 |
 
-That's about 30× faster cold start, about 22× less idle RAM and about 27× smaller install.
+<sub>Same Linux x86-64 machine, using `google/gemini-3.5-flash-lite` through OpenRouter. Timings and RAM were measured on 23 December 2026, and the RadSim Blood binary size on 24 December. The size leaves out the 1.6 MB memory engine.</sub>
 
 ## Install
 
-You need Blood 0.0.19 (Linux x86-64 or arm64, or macOS on Apple Silicon). To install Blood:
+You need Clang 16+ and Blood 0.0.19, on Linux (x86-64 or arm64) or macOS (Apple Silicon).
+
+**1. Install Blood**
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Then build and install radsim-blood:
+**2. Build RadSim Blood**
 
 ```sh
-git clone https://github.com/MBemera/radsim-blood.git
-cd radsim-blood
+git clone https://github.com/MBemera/radsimblood.git
+cd radsimblood
 ./build.sh
-mkdir -p ~/.local/bin
-install -m 755 blood/bin/radsim-blood ~/.local/bin/radsim-blood
-install -m 755 blood/bin/bbb ~/.local/bin/bbb
 ```
 
-`./build.sh` also builds the vendored Blood Brain Barrier memory engine (`blood/bin/bbb`) from `vendor/blood-brain-barrier`.
+**3. Put it on your `PATH`**
 
-If `radsim-blood` isn't found, add `~/.local/bin` to your `PATH`: `export PATH="$HOME/.local/bin:$PATH"`.
+```sh
+mkdir -p ~/.local/bin
+ln -sf "$PWD/blood/bin/radsim-blood" ~/.local/bin/radsim-blood
+ln -sf "$PWD/blood/bin/bbb" ~/.local/bin/bbb
+export PATH="$HOME/.local/bin:$PATH"
+```
 
-## Self-hosting
-
-radsim-blood is written in Blood and knows it. From any directory its `blood_self` tool can report your source checkout, run `blood check`, run `blood test`, and rebuild with `./build.sh` (the build replaces binaries atomically so a running agent can rebuild itself). When using an installed binary outside the checkout, set `RADSIM_SOURCE_DIR=/path/to/radsim-blood`. The `memory` tool and `/memory` command use Blood Brain Barrier (`bbb`) for persistent local memory under `~/.radsim/blood-brain-barrier`.
+Keep the checkout: the boot bleed and self-rebuilding use it.
 
 ## Run
 
@@ -57,6 +109,27 @@ radsim-blood is written in Blood and knows it. From any directory its `blood_sel
 radsim-blood
 ```
 
-The first time you run `radsim-blood`, the same setup wizard as Python RadSim walks you through accepting the terms, choosing a provider and model, and pasting your API key. It saves the key to `~/.radsim/.env` and goes straight into the `radsim>` prompt. You can also export `OPENROUTER_API_KEY` directly (or `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `RUNPOD_API_KEY` with `--provider`). Run `radsim-blood --setup` or type `/setup` to run the wizard again.
+The first run walks you through the terms, a provider and model, and your API key, which is saved to `~/.radsim/.env`. Run `radsim-blood --setup` to go through it again.
+
+It works with OpenRouter, OpenAI, Anthropic and RunPod/vLLM. For a one-off task:
+
+```sh
+radsim-blood --print "Explain the layout of this repo"
+```
+
+## What else it does
+
+- **Remembers.** [Blood Brain Barrier](https://github.com/MBemera/blood-brain-barrier) keeps memory on your machine and recalls it as you work. See `/memory`.
+- **Learns.** It saves procedures that worked and reuses them. See `/skills`.
+- **Takes your own commands.** Make one with `/cmd create <name> <prompt>`.
+- **Rebuilds itself.** It can check, test and rebuild its own Blood source.
+
+## More
+
+- [README-BLOOD.md](README-BLOOD.md): every flag and command, how it compares with Python RadSim, and known gaps
+- [design/](design): the scenes, font sources and renders
+- [DISCLAIMER.md](DISCLAIMER.md) and [LICENSE](LICENSE)
 
 Blood 0.0.19 is pre-alpha and its TLS is unaudited, so treat this as experimental.
+
+<sub>GitHub doesn't recognise Blood yet, so this repo shows no language bar. The app is written in Blood; the Python and JavaScript files are design and test helpers.</sub>
