@@ -360,7 +360,7 @@ def render_lockup():
 
 # ── 5. Five agent chat font style options ─────────────────────────────────
 def render_agent_font_options():
-    W, H = 1800, 1540
+    W, H = 1800, 1320
     img = canvas(W, H, glow1=(0.12, 0.08), glow2=(0.9, 0.92))
     rounded(img, (48, 40, W - 48, H - 40), 24, fill=(9, 3, 5), outline=(80, 18, 28), width=1)
     f_eye = fnt(MONO_B, 15)
@@ -369,10 +369,10 @@ def render_agent_font_options():
     f_sample = fnt(SANG, 40)
     f_sample_sm = fnt(SANG, 24)
 
-    text(img, (84, 78), "SANGUINE AGENT FONT", f_eye, CRIMSON)
-    text(img, (W - 84, 78), "5 STYLES  ·  PUA FALLBACK  ·  /font agent 1-5", f_eye, ROSE_DIM, anchor="ra")
+    text(img, (84, 78), "SANGUINE AGENT FONT  ·  BLOOD RED", f_eye, CRIMSON)
+    text(img, (W - 84, 78), "4 STYLES  ·  PUA FALLBACK  ·  /font agent 1-4", f_eye, ROSE_DIM, anchor="ra")
     gradient_mask_text(img, "PICK YOUR AGENT VOICE", fnt(SANG, 74), 80, 104, CRIMSON, EMBER, glow=CRIMSON, glow_radius=10, glow_alpha=60)
-    text(img, (84, 206), "Agent chat text maps to Sanguine PUA glyphs — user input stays in your terminal's normal font. /font agent <1-5|off>.", f_sm, ROSE_DIM)
+    text(img, (84, 206), "Agent chat text maps to Sanguine PUA glyphs in blood red — user input stays in your terminal's normal font. /font agent <1-4|off>.", f_sm, ROSE_DIM)
     drips(img, 84, W - 84, 242, seed=4, count=10)
 
     BASE, STRIDE = 0xE3E4, 95
@@ -383,26 +383,22 @@ def render_agent_font_options():
         ("2", "BOLD", "Sanguine Bold", "Heavier strokes for stronger contrast.", "blood remembers. blood learns.", "BBB holds 9 records, 4 graph nodes."),
         ("3", "ITALIC", "Sanguine Italic", "Slanted, condensed, fast-looking.", "blood remembers. blood learns.", "BBB holds 9 records, 4 graph nodes."),
         ("4", "BOLD ITALIC", "Sanguine Bold Italic", "Weight + slant — the loudest agent voice.", "blood remembers. blood learns.", "BBB holds 9 records, 4 graph nodes."),
-        ("5", "SHADOW", "Sanguine Shadow", "Extruded drop-shadow, blood-embossed 3D.", "blood remembers. blood learns.", "BBB holds 9 records, 4 graph nodes."),
     ]
     y = 286
-    card_h = 206
+    card_h = 220
     for i, (num, nm, lbl, desc, s1, s2) in enumerate(styles):
         rounded(img, (84, y, W - 84, y + card_h), 16, fill=(14, 5, 8), outline=(72, 18, 28) if i != 0 else (150, 36, 56), width=1)
-        # number badge
-        rounded(img, (108, y + 26, 166, y + 84), 14, fill=(30, 8, 14), outline=CRIMSON, width=1)
-        text(img, (137, y + 40), num, f_label, EMBER if i == 4 else CRIMSON, anchor="ma")
-        text(img, (190, y + 26), nm, f_label, PLASMA)
-        text(img, (190, y + 56), lbl, f_sm, ROSE_DIM)
-        text(img, (190, y + 80), desc, f_sm, DIM)
-        # sample text using the actual PUA glyph block
-        gradient_mask_text(img, pua(s1, i), f_sample, 190, y + 104, CRIMSON, EMBER) if i in (1, 3) else text(img, (190, y + 104), pua(s1, i), f_sample, ROSE)
-        text(img, (190, y + 154), pua(s2, i), f_sample_sm, PLASMA)
+        rounded(img, (108, y + 28, 166, y + 86), 14, fill=(30, 8, 14), outline=CRIMSON, width=1)
+        text(img, (137, y + 42), num, f_label, EMBER, anchor="ma")
+        text(img, (190, y + 28), nm, f_label, PLASMA)
+        text(img, (190, y + 58), lbl, f_sm, ROSE_DIM)
+        text(img, (190, y + 82), desc, f_sm, DIM)
+        gradient_mask_text(img, pua(s1, i), f_sample, 190, y + 106, CRIMSON, EMBER)
+        text(img, (190, y + 164), pua(s2, i), f_sample_sm, (255, 140, 150))
         y += card_h + 16
 
-    text(img, (W // 2, H - 78), "Selected in RadSim with /font agent 1-5  ·  plain system mono: /font agent off  ·  /copy preserves the raw ASCII reply", f_sm, DIM, anchor="ma")
+    text(img, (W // 2, H - 84), "Selected in RadSim with /font agent 1-4  ·  plain system mono: /font agent off  ·  /copy preserves the raw ASCII reply", f_sm, DIM, anchor="ma")
     save(img, "sanguine-agent-font-options.png")
-
 
 if __name__ == "__main__":
     render_specimen()

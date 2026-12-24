@@ -1027,7 +1027,7 @@ FIRST_CODE = 32
 LAST_CODE = 126
 PUA_BASE = 0xE3E4  # agent-only Sanguine glyph aliases (unclaimed by terminal/Nerd fonts)
 PUA_STRIDE = LAST_CODE - FIRST_CODE + 1  # 95 glyphs per style
-STYLE_NAMES = ["classic", "bold", "italic", "bolditalic", "shadow"]
+STYLE_NAMES = ["classic", "bold", "italic", "bolditalic"]
 
 
 def parse_art(raw: str) -> list[str]:
@@ -1074,23 +1074,8 @@ def glyph_contours(rows: list[str], style: str = "classic") -> list[list[tuple[i
       bold        strokes expanded (heavier weight)
       italic      condensed + slanted right
       bolditalic  bold weight with italic slant
-      shadow      block drop-shadow extrusion (3D blood-embossed look)
     """
     on = [[ch == "#" for ch in row] for row in rows]
-    if style == "shadow":
-        shadow = [row[:] for row in on]
-        for r in range(ROWS):
-            for c in range(COLS):
-                if not on[r][c]:
-                    continue
-                if r + 1 < ROWS:
-                    shadow[r + 1][c] = True
-                if c + 1 < COLS:
-                    shadow[r][c + 1] = True
-                if r + 1 < ROWS and c + 1 < COLS:
-                    shadow[r + 1][c + 1] = True
-        on = shadow
-
     grow_x = 20 if style in ("bold", "bolditalic") else 0
     grow_y = 14 if style in ("bold", "bolditalic") else 0
     italic = style in ("italic", "bolditalic")
