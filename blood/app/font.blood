@@ -1,13 +1,13 @@
 namespace radsim_blood
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Radsim Blood — native custom-font renderer
+// Sanguine — native custom-font renderer (RadSim agent typeface)
 //
 // A self-contained 5x8 angular display face drawn from the Sanguine Blood
 // Wraith theme (crimson #e11d48, ember #ff5a3c, plasma #fff1f2): chamfered
 // "faceted" stroke corners, droplet dots (i, j, period, colon, semicolon),
 // fangs and drip descenders. GLYPHS mirrors design/fonts/build_font.py and
-// the installable RadsimBlood.ttf/.woff2/.bdf/.psf. No terminal font
+// the installable Sanguine.ttf/.woff2/.bdf/.psf. No terminal font
 // installation is needed: render_agent_header / render_agent_badge /
 // render_compact_wordmark draw it with Unicode braille and block cells,
 // visually separating the agent voice from the user's own prompt.
@@ -320,7 +320,7 @@ priv fn block_row_gradient(text: str, row: u64, truecolor: bool, c0: Ink, c1: In
 
 // ── Public font renderers ─────────────────────────────────────────────────
 
-/// Render text in the compact 2-row braille form of the Radsim Blood font.
+/// Render text in the compact 2-row braille form of the Sanguine font.
 /// Each glyph is 3 braille cells wide (5 pixels at 2 dots/cell). Supports
 /// multi-line input via '\n' (each line becomes 2 braille rows). Plain text.
 pub fn render_font_text(text: str) -> str {
@@ -344,7 +344,7 @@ pub fn render_font_text(text: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-/// Render text in the solid-block (█) form of the Radsim Blood font: 8 rows
+/// Render text in the solid-block (█) form of the Sanguine font: 8 rows
 /// tall, each glyph 5 columns wide with a one-column gap. Best for short
 /// badges and wordmarks. Supports multi-line input via '\n'. Plain text.
 pub fn render_font_text_block(text: str) -> str {
@@ -366,24 +366,34 @@ pub fn render_font_text_block(text: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-/// Compact 4-row half-block "RADSIM" wordmark for tight headers. Uses ▀ ▄ █
-/// over two pixel rows per line; crimson→ember gradient when truecolor.
+pub fn font_family_name() -> str { "Sanguine" }
+
+/// Compact 4-row half-block "RADSIM" wordmark in the Sanguine typeface.
+/// Uses ▀ ▄ █ over two pixel rows per line with a smooth per-column
+/// crimson→ember gradient when truecolor.
 pub fn render_compact_wordmark(truecolor: bool) -> str {
     let word = "RADSIM"
     let total: u64 = 6
+    let max_col: u64 = 34
     let out = std.bytes.Bytes.with_capacity(2048)
     for pair in 0..4u64 {
-        let row = std.bytes.Bytes.with_capacity(512)
+        let row = std.bytes.Bytes.with_capacity(768)
         let top_off = (pair * 2) * 6
         let bot_off = (pair * 2 + 1) * 6
         let i: u64 = 0
+        let gcol: u64 = 0
         for c in word.chars() {
             let g = GLYPHS[glyph_index_cp(c.to_u64())]
-            if truecolor {
-                let t = i.to_f64() / (total - 1).to_f64()
-                row.push_str(ink_fg(ink_lerp(ink_crimson(), ink_ember(), t)))
-            }
             for col in 0..5u64 {
+                if truecolor {
+                    let t = gcol.to_f64() / max_col.to_f64()
+                    let rgb = if t < 0.72 {
+                        ink_lerp(ink_crimson(), ink_ember(), t / 0.72)
+                    } else {
+                        ink_lerp(ink_ember(), ink_rose(), (t - 0.72) / 0.28)
+                    }
+                    row.push_str(ink_fg(rgb))
+                }
                 let top_on = g.byte(top_off + col) == '#'
                 let bot_on = g.byte(bot_off + col) == '#'
                 if top_on && bot_on {
@@ -395,14 +405,16 @@ pub fn render_compact_wordmark(truecolor: bool) -> str {
                 } else {
                     row.push_str(" ")
                 }
-            }
-            if truecolor {
-                row.push_str(FONT_ANSI_RESET)
+                gcol += 1
             }
             i = i + 1
             if i < total {
                 row.push_str(" ")
+                gcol += 1
             }
+        }
+        if truecolor {
+            row.push_str(FONT_ANSI_RESET)
         }
         let line = row.to_str() catch { std.Malformed { .. } => "" }
         if pair > 0 {
@@ -502,22 +514,51 @@ priv fn cap_tag(s: str) -> str {
     trim_end_spaces(cut)
 }
 
-/// Prominent 5-line agent signature: a 4-row solid half-block custom-font
-/// "RADSIM" wordmark with a plasma/ember/rose tag line. Used above interactive
-/// agent replies so RadSim's voice reads in the custom typeface/palette.
+/// Gradient hairline beneath the Sanguine wordmark (35 columns, matching its width).
+priv fn sanguine_hairline(truecolor: bool) -> str {
+    let cols: u64 = 35
+    if !truecolor {
+        let plain = ""
+        for _ in 0..cols { plain.push("━") }
+        return plain
+    }
+    let row = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..cols {
+        let t = i.to_f64() / (cols - 1).to_f64()
+        let rgb = if t < 0.72 {
+            ink_lerp(ink_crimson(), ink_ember(), t / 0.72)
+        } else {
+            ink_lerp(ink_ember(), ink_rose(), (t - 0.72) / 0.28)
+        }
+        row.push_str(ink_fg(rgb))
+        row.push_str("━")
+    }
+    row.push_str(FONT_ANSI_RESET)
+    row.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Prominent 6-line agent signature: 4-row solid half-block Sanguine "RADSIM"
+/// wordmark, gradient hairline, and a `SANGUINE · provider/model · ❯ sanguine
+/// agent` tag line. Used above interactive agent replies so RadSim's voice
+/// reads in the Sanguine typeface and palette distinct from the user's prompt.
 pub fn render_agent_wordmark(provider: str, model: str, truecolor: bool) -> str {
     let tag = format_agent_tag(provider, model)
     let out = render_compact_wordmark(truecolor)
     out.push("\n  ")
+    out.push(sanguine_hairline(truecolor))
+    out.push("\n  ")
     if truecolor {
-        out.push(ink_text(tag, true, ink_plasma()))
+        out.push(ink_text("SANGUINE", true, ink_ember()))
         out.push("  ")
+        out.push(ink_text("·", true, ink_rose()))
+        out.push("  ")
+        out.push(ink_text(tag, true, ink_plasma()))
+        out.push("   ")
         out.push(ink_text("❯", true, ink_ember()))
         out.push(" ")
         out.push(ink_text("sanguine agent", true, ink_rose()))
     } else {
-        out.push(tag)
-        out.push("  ❯ sanguine agent")
+        out.push("SANGUINE  ·  $tag   ❯ sanguine agent")
     }
     out
 }

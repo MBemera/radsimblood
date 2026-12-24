@@ -20,6 +20,6 @@ and wider terminal UI/graphics projects. Full raw report: /tmp/opencode/research
 
 ## Implemented in this change
 - `blood/app/terminal_ux.blood` — OSC/DEC chrome + clipboard + notifications + hyperlink helpers.
-- `blood/app/font.blood` + `design/fonts/` — custom RadSim Blood font (TTF/WOFF2/BDF/PSF + Blood renderer) for agent identity distinct from user chat.
+- `blood/app/font.blood` + `design/fonts/` — the **Sanguine** custom RadSim agent typeface (Sanguine.ttf/.woff2/.bdf/.psf + native Blood renderer) for agent identity distinct from user chat; design renders in `design/renders/`.
 - Native fuzzy subsequence search for live OpenRouter models.
 - Wired chrome into turn start/tool progress/finish/exit and `/copy`.

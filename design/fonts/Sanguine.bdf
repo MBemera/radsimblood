@@ -1,6 +1,6 @@
 STARTFONT 2.1
-COMMENT Radsim Blood - Sanguine display typeface (5x8 master, 5x7 caps)
-FONT -RadsimBlood-Regular-Medium-R-Normal--8-80-75-75-C-60-ISO10646-1
+COMMENT Sanguine - Sanguine display typeface (5x8 master, 5x7 caps)
+FONT -Sanguine-Regular-Medium-R-Normal--8-80-75-75-C-60-ISO10646-1
 SIZE 8 75 75
 FONTBOUNDINGBOX 5 8 0 -1
 STARTPROPERTIES 6
@@ -8,7 +8,7 @@ FONT_ASCENT 7
 FONT_DESCENT 1
 DEFAULT_CHAR 32
 COPYRIGHT "Copyright (c) 2026 RadSim Blood project"
-FAMILY_NAME "Radsim Blood"
+FAMILY_NAME "Sanguine"
 WEIGHT_NAME "Medium"
 ENDPROPERTIES
 CHARS 95

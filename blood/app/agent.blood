@@ -1142,6 +1142,15 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             return true
         }
         let key = to_ascii_lower(rest.trim())
+        if key == "install" {
+            let installed = install_sanguine_font()
+            if !installed.is_empty() {
+                write_stdout("  \x1b[32m✓\x1b[0m Installed Sanguine font: $installed (family: Sanguine)\n")
+            } else {
+                write_stdout("  Could not locate design/fonts/Sanguine.ttf. Run from the radsim-blood checkout or copy it to ~/.local/share/fonts/ and run fc-cache -f.\n")
+            }
+            return true
+        }
         let found_key = ""
         for p in profiles {
             if p.key == key {
@@ -1149,7 +1158,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             }
         }
         if found_key.is_empty() {
-            write_stdout("  Unknown font profile '$key'. Choices: nerd, unicode, ascii.\n")
+            write_stdout("  Unknown font profile '$key'. Choices: nerd, unicode, ascii, or install.\n")
             return true
         }
         if save_setting("theme_font_profile", json_quote(found_key.clone())) {
