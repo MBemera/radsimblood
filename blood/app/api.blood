@@ -37,7 +37,15 @@ pub fn build_openai_request_json(
     tools_json: str,
     stream: bool,
 ) -> str {
-    let b = std.bytes.Bytes.with_capacity(2048)
+    let capacity: u64 = 2048 + system_prompt.len + tools_json.len
+    let extra: u64 = 0
+    for m in messages {
+        extra += m.content.len + m.role.len + m.tool_call_id.len + m.reasoning_details.len + 64
+        for tc in m.tool_calls {
+            extra += tc.id.len + tc.name.len + tc.arguments.len + 32
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(capacity + extra)
     b.push_str("{\"model\":")
     std.json.push_str(mut b, model)
     b.push_str(",\"stream\":")
@@ -106,7 +114,15 @@ pub fn build_anthropic_request_json(
     tools_json: str,
     stream: bool,
 ) -> str {
-    let b = std.bytes.Bytes.with_capacity(2048)
+    let capacity: u64 = 2048 + system_prompt.len + tools_json.len
+    let extra: u64 = 0
+    for m in messages {
+        extra += m.content.len + m.role.len + m.tool_call_id.len + 64
+        for tc in m.tool_calls {
+            extra += tc.id.len + tc.name.len + tc.arguments.len + 32
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(capacity + extra)
     b.push_str("{\"model\":")
     std.json.push_str(mut b, model)
     b.push_str(",\"max_tokens\":8192,\"stream\":")
@@ -424,8 +440,14 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
     let rd_items: Vec<RdAccum> = []
     let native_stop_reason = ""
 
-    let lines = body.lines()
-    for raw_line in lines {
+    let pos: u64 = 0
+    let blen: u64 = body.len()
+    while pos < blen {
+        let next_nl = try { body.find_from("\n", pos)? } catch {
+            NotFound { .. } => blen,
+        }
+        let raw_line = body[pos..next_nl]
+        pos = if next_nl < blen { next_nl + 1 } else { blen }
         let line = raw_line.trim()
         if !line.starts_with("data:") { continue }
         let payload = line[5..].trim()
@@ -567,8 +589,14 @@ pub fn parse_anthropic_sse(body: str) -> ApiResponse {
     let tc_args: Vec<str> = []
     let cur_tool_idx: Option<u64> = .None
 
-    let lines = body.lines()
-    for raw_line in lines {
+    let pos: u64 = 0
+    let blen: u64 = body.len()
+    while pos < blen {
+        let next_nl = try { body.find_from("\n", pos)? } catch {
+            NotFound { .. } => blen,
+        }
+        let raw_line = body[pos..next_nl]
+        pos = if next_nl < blen { next_nl + 1 } else { blen }
         let line = raw_line.trim()
         if !line.starts_with("data:") { continue }
         let payload = line[5..].trim()
