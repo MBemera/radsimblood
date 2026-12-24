@@ -725,11 +725,14 @@ priv fn trim_trailing_slash(u: str) -> str {
 
 priv struct StreamDisplay {
     pub show_reasoning: bool = true
+    pub agent_style: bool = false
     pub reasoning_started: bool = false
     pub text_started: bool = false
     pub spinner_cleared: bool = false
     pub any_output: bool = false
 }
+
+const AGENT_TEXT_STYLE: str = "\x1b[38;2;254;205;211m"
 
 priv fn stream_write(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
@@ -756,7 +759,7 @@ priv fn display_reasoning_chunk(text: str, mut d: StreamDisplay) needs { std.sys
     stream_clear_spinner(mut d)
     if !d.reasoning_started {
         if d.text_started {
-            stream_write("\n")
+            stream_write("\x1b[0m\n")
             d.text_started = false
         }
         stream_write("  \x1b[2m")
@@ -773,6 +776,9 @@ priv fn display_text_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdi
         stream_write("\x1b[0m\n")
         d.reasoning_started = false
     }
+    if !d.text_started && d.agent_style {
+        stream_write(AGENT_TEXT_STYLE)
+    }
     stream_write(text)
     d.text_started = true
     d.any_output = true
@@ -785,6 +791,9 @@ priv fn finish_stream_display(mut d: StreamDisplay, final_text: str) needs { std
         d.reasoning_started = false
     }
     if d.text_started {
+        if d.agent_style {
+            stream_write("\x1b[0m")
+        }
         if !final_text.ends_with("\n") {
             stream_write("\n")
         }
@@ -819,22 +828,42 @@ priv fn display_sse_event(data: str, is_anthropic: bool, mut d: StreamDisplay) n
     if (cur.opt_field("choices") catch { std.json.Bad { .. } => .None }) is .Some(choices) {
         if (choices.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(choice) {
             if (choice.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
+                // OpenRouter/DeepSeek can send the same reasoning text in more than
+                // one field on a single delta (reasoning, reasoning_content, and
+                // reasoning_details). Display only the first non-empty source per
+                // delta so reasoning traces are never duplicated.
+                let shown_reasoning = false
                 let r1 = delta.str_or("reasoning", "") catch { std.json.Bad { .. } => "" }
-                if !r1.is_empty() { display_reasoning_chunk(r1, mut d) }
-                let r2 = delta.str_or("reasoning_content", "") catch { std.json.Bad { .. } => "" }
-                if !r2.is_empty() { display_reasoning_chunk(r2, mut d) }
-                if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds) {
-                    loop (r: u64 = 0) {
-                        let elem_opt = rds.next_elem() catch { std.json.Bad { .. } => .None }
-                        let .Some(rd_elem) = elem_opt else { break }
-                        let rt = rd_elem.str_or("text", "") catch { std.json.Bad { .. } => "" }
-                        if !rt.is_empty() {
-                            display_reasoning_chunk(rt, mut d)
-                        } else {
-                            let rs = rd_elem.str_or("summary", "") catch { std.json.Bad { .. } => "" }
-                            if !rs.is_empty() { display_reasoning_chunk(rs, mut d) }
+                if !r1.is_empty() {
+                    display_reasoning_chunk(r1, mut d)
+                    shown_reasoning = true
+                }
+                if !shown_reasoning {
+                    let r2 = delta.str_or("reasoning_content", "") catch { std.json.Bad { .. } => "" }
+                    if !r2.is_empty() {
+                        display_reasoning_chunk(r2, mut d)
+                        shown_reasoning = true
+                    }
+                }
+                if !shown_reasoning {
+                    if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds) {
+                        loop (r: u64 = 0) {
+                            if shown_reasoning { break }
+                            let elem_opt = rds.next_elem() catch { std.json.Bad { .. } => .None }
+                            let .Some(rd_elem) = elem_opt else { break }
+                            let rt = rd_elem.str_or("text", "") catch { std.json.Bad { .. } => "" }
+                            if !rt.is_empty() {
+                                display_reasoning_chunk(rt, mut d)
+                                shown_reasoning = true
+                            } else {
+                                let rs = rd_elem.str_or("summary", "") catch { std.json.Bad { .. } => "" }
+                                if !rs.is_empty() {
+                                    display_reasoning_chunk(rs, mut d)
+                                    shown_reasoning = true
+                                }
+                            }
+                            continue(r + 1)
                         }
-                        continue(r + 1)
                     }
                 }
                 let chunk = delta.str_or("content", "") catch { std.json.Bad { .. } => "" }
@@ -911,7 +940,7 @@ pub fn send_chat_request(
     }
 
     if cfg.stream && display {
-        let disp = StreamDisplay { show_reasoning: cfg.show_reasoning }
+        let disp = StreamDisplay { show_reasoning: cfg.show_reasoning, agent_style: display && std.sys.Stdio.is_tty(1) }
         let stream_res: Result<StreamResult, http.ClientError> =
             provide { http.Client.Retry(retry_cfg) } {
                 try {

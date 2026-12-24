@@ -502,6 +502,26 @@ priv fn cap_tag(s: str) -> str {
     trim_end_spaces(cut)
 }
 
+/// Prominent 5-line agent signature: a 4-row solid half-block custom-font
+/// "RADSIM" wordmark with a plasma/ember/rose tag line. Used above interactive
+/// agent replies so RadSim's voice reads in the custom typeface/palette.
+pub fn render_agent_wordmark(provider: str, model: str, truecolor: bool) -> str {
+    let tag = format_agent_tag(provider, model)
+    let out = render_compact_wordmark(truecolor)
+    out.push("\n  ")
+    if truecolor {
+        out.push(ink_text(tag, true, ink_plasma()))
+        out.push("  ")
+        out.push(ink_text("❯", true, ink_ember()))
+        out.push(" ")
+        out.push(ink_text("sanguine agent", true, ink_rose()))
+    } else {
+        out.push(tag)
+        out.push("  ❯ sanguine agent")
+    }
+    out
+}
+
 priv fn format_agent_tag(provider: str, model: str) -> str {
     let p = sanitize_tag(provider)
     let m = sanitize_tag(model)
