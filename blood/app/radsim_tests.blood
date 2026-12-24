@@ -648,12 +648,28 @@ test "procedural emblem produces valid PNG, SVG, Kitty sequence, and scene plan"
     assert kseq.starts_with("\x1b_Ga=T,f=100,r=6")
 
     let hb = render_halfblock_banner_frame(0.5, 1.0, 1.0)
-    assert hb.contains("▀") && hb.contains("█") && hb.contains("◈")
-    // Cloaked Prism Agent glowing cyan eye pixels: upper (86, 236, 255), lower (72, 224, 252)
-    assert hb.contains("48;2;86;236;255m") && hb.contains("38;2;72;224;252m")
+    assert hb.contains("▀") && hb.contains("█") && hb.contains("◉")
+    // Sanguine Blood Wraith halfblock banner uses truecolor blood palette + glowing eyes.
+    assert hb.contains("38;2;") && hb.contains("48;2;")
+    assert !hb.contains("48;2;86;236;255m") && !hb.contains("38;2;72;224;252m")
+    // Blood themed SVG + sample pixels: glowing arterial eyes and crimson drop body.
+    assert svg.contains("#e11d48") && svg.contains("#ff5a3c")
+    let (er, eg, eb, ea) = emblem_sample_rgb(-0.19, -0.015, 0.45, 1.0)
+    assert ea == 255 && er > 120 && er > eg && er > eb
+    let (br, bg, bb, ba) = emblem_sample_rgb(0.38, 0.30, 0.45, 1.0)
+    assert ba == 255 && br > bg && br > bb
 
     let plain = render_settled_banner(false)
-    assert plain.contains("◈") && plain.contains("██████") && !plain.contains("\x1b[")
+    assert plain.contains("◉") && plain.contains("██████") && !plain.contains("\x1b[")
+    assert plain.contains("▇") || plain.contains("▆") || plain.contains("▄")
+
+    // Graphical bleed drips grow with progress and use the blood palette in truecolor.
+    let bleed0 = render_blood_bleed_drips(0.0, false)
+    let bleed1 = render_blood_bleed_drips(1.0, false)
+    assert bleed0.trim().is_empty()
+    assert bleed1.contains("▇") || bleed1.contains("▆") || bleed1.contains("▄")
+    let bleed_tc = render_blood_bleed_drips(1.0, true)
+    assert bleed_tc.contains("38;2;") && bleed_tc.contains("\x1b[0m")
 
     let plan = build_scene_plan_json(10, 30)
     assert plan.contains("\"version\": 1")

@@ -32,80 +32,137 @@ priv fn to_u8_rgb(v: f32) -> u8 {
     c.to_u8()
 }
 
-/// Evaluate one normalized pixel (u, v in [-1, 1]) of the Cloaked Prism Agent emblem.
-/// Returns (r, g, b, a) in [0, 255].
+/// Evaluate one normalized pixel (u, v in [-1, 1]) of the Sanguine Blood Wraith emblem.
+/// A hooded blood-drop character with glowing arterial eyes, bleeding eye trails,
+/// fangs, a pulsing blood-drop sigil, and dripping hem. Returns (r, g, b, a).
 priv fn sample_emblem_pixel(u: f32, v: f32, spec_phase: f32, eye_glow: f32) -> (u8, u8, u8, u8) {
     let au = f32_abs(u)
 
-    // Outer hexagonal/diamond cloak silhouette
-    let hood_top = v < -0.15
-    let in_outer = if hood_top {
-        // Pointed faceted hood: |u| <= 0.85 * (1.0 + (v + 0.15) * 1.15)
-        let lim = 0.82 * (1.0 + (v + 0.15) * 1.10)
-        v >= -0.92 && au <= lim
-    } else if v <= 0.55 {
-        // Wide shoulders/cloak body
-        let lim = 0.82 + (v + 0.15) * 0.18
-        au <= lim
+    // Blood-drop silhouette: pointed hood at the top, rounded drop body below.
+    let in_drop = if v < 0.08 {
+        let tip_t = clamp01((v + 0.98) / 1.06)
+        let lim = 0.82 * tip_t
+        v >= -0.98 && au <= lim
     } else {
-        // Tapered prism base
-        let lim = 0.94 - (v - 0.55) * 2.15
-        v <= 0.92 && au <= lim
+        let dx = au / 0.80
+        let dy = (v - 0.08) / 0.84
+        v <= 0.92 && (dx * dx + dy * dy) <= 1.0
     }
 
-    if !in_outer {
+    // Hanging blood drips bleeding off the lower rim.
+    let in_drip_center = (v >= 0.80 && v <= 1.04 && au <= 0.085 - (v - 0.80) * 0.25)
+        || (v >= 0.90 && v <= 1.08 && ((au * au) + (v - 0.99) * (v - 0.99) * 1.7) <= 0.014)
+    let side_dx = au - 0.52
+    let in_drip_side = (v >= 0.70 && v <= 0.97 && f32_abs(side_dx) <= 0.045)
+        || (v >= 0.86 && v <= 1.02 && ((side_dx * side_dx) + (v - 0.99) * (v - 0.99) * 1.6) <= 0.009)
+    if !in_drop && !in_drip_center && !in_drip_side {
         return (0, 0, 0, 0)
     }
 
-    // Inner obsidian visor cutout
-    let in_visor = au <= 0.44 && v >= -0.24 && v <= 0.34
-        && (au + (v - 0.05) * (v - 0.05) * 0.65) <= 0.48
-
-    if in_visor {
-        // Glowing cyan eyes inside the visor
-        let lx = u + 0.20
-        let rx = u - 0.20
-        let ey = v - 0.02
-        let dl2 = lx * lx + ey * ey * 1.6
-        let dr2 = rx * rx + ey * ey * 1.6
-        let d2 = if dl2 < dr2 { dl2 } else { dr2 }
-        let core = if d2 < 0.0085 { 1.0 } else { 0.0 }
-        let halo = clamp01(1.0 - d2 * 18.0) * eye_glow
-        let g_amt = clamp01(core * eye_glow + halo * 0.65)
-        let r = lerp_f32(17.0 / 255.0, 120.0 / 255.0, g_amt)
-        let g = lerp_f32(20.0 / 255.0, 245.0 / 255.0, g_amt)
-        let b = lerp_f32(30.0 / 255.0, 255.0 / 255.0, g_amt)
-        return (to_u8_rgb(r), to_u8_rgb(g), to_u8_rgb(b), 255)
+    if !in_drop {
+        // Glossy drips: deep clotted crimson with a thin plasma highlight.
+        let side_bias = clamp01((u + 0.62) / 1.24)
+        let r = lerp_f32(0.62, 0.90, side_bias)
+        let g = lerp_f32(0.03, 0.10, side_bias)
+        let b = lerp_f32(0.08, 0.20, side_bias)
+        let gloss = clamp01(1.0 - f32_abs(u + 0.52) * 40.0) * 0.25
+        return (
+            to_u8_rgb(r + gloss),
+            to_u8_rgb(g + gloss * 0.5),
+            to_u8_rgb(b + gloss * 0.6),
+            255,
+        )
     }
 
-    // Faceted prism shading: left half cyan-blue, right half indigo-violet
-    let t_lr = clamp01((u + 0.95) / 1.90)
-    let facet = if u < 0.0 {
-        if v < 0.1 { 0.12 } else { 0.04 }
-    } else {
-        if v < 0.1 { -0.05 } else { 0.06 }
-    }
+    // Faceted arterial shading: clotted dark left half, bright arterial right half.
+    let t_lr = clamp01((u + 0.85) / 1.70)
+    let base_r = lerp_f32(0.38, 0.86, t_lr)
+    let base_g = lerp_f32(0.015, 0.12, t_lr)
+    let base_b = lerp_f32(0.05, 0.24, t_lr)
+    let ridge = clamp01(1.0 - au * 16.0) * 0.20
+    let top_glow = clamp01(1.0 + v * 0.35) * 0.08
 
-    let base_r = lerp_f32(0.28, 0.76, t_lr) + facet
-    let base_g = lerp_f32(0.84, 0.48, t_lr) + facet * 0.5
-    let base_b = lerp_f32(0.98, 0.92, t_lr)
-
-    // Brushed-metal diagonal specular sweep controlled by spec_phase in [0, 1]
-    let sweep_pos = -1.6 + spec_phase * 3.2
+    // Diagonal plasma sheen (graphical bleed highlight) sweeping across the silhouette.
+    let sweep_pos = -1.6 + clamp01(spec_phase) * 3.2
     let diag = (u * 0.75 + v * 0.66) - sweep_pos
-    let spec = clamp01(1.0 - f32_abs(diag) * 4.5)
-    let spec2 = spec * spec * 0.55
+    let spec = clamp01(1.0 - f32_abs(diag) * 4.4)
+    let spec2 = spec * spec * 0.62
 
-    // Subtle ridge highlight along center seam
-    let ridge = clamp01(1.0 - au * 14.0) * (if v < -0.24 { 0.35 } else { 0.12 })
+    let r = clamp01(base_r + ridge + spec2 + top_glow)
+    let g = clamp01(base_g + ridge * 0.35 + spec2 * 0.52 + top_glow * 0.4)
+    let b = clamp01(base_b + ridge * 0.25 + spec2 * 0.58 + top_glow * 0.4)
 
-    let r = clamp01(base_r + spec2 + ridge)
-    let g = clamp01(base_g + spec2 + ridge)
-    let b = clamp01(base_b + spec2 * 0.8 + ridge)
+    // Darker hood-mantle band around the lower third for the wraith silhouette.
+    let mantle_band = clamp01(1.0 - f32_abs(v - 0.44) * 9.0)
+    r = clamp01(r - mantle_band * 0.08)
+    g = clamp01(g * (1.0 - mantle_band * 0.35))
+    b = clamp01(b * (1.0 - mantle_band * 0.30))
+
+    // Bleeding eye trails running down the face from both eyes.
+    let trail_l = v >= 0.02 && v <= 0.46 && f32_abs(u + 0.195) <= 0.030 - (v * 0.03)
+    let trail_r = v >= 0.02 && v <= 0.34 && f32_abs(u - 0.195) <= 0.024 - (v * 0.028)
+    if trail_l || trail_r {
+        let pulse = 0.85 + 0.15 * clamp01(eye_glow)
+        return (to_u8_rgb(0.95 * pulse), to_u8_rgb(0.10 * pulse), to_u8_rgb(0.19 * pulse), 255)
+    }
+
+    // Obsidian visor mask.
+    let vx = u / 0.49
+    let vy = (v - 0.02) / 0.21
+    let in_visor = (vx * vx + vy * vy) <= 1.0
+    if in_visor {
+        // Slanted glowing arterial eyes.
+        let lx = u + 0.19
+        let rx = u - 0.19
+        let ey = v + 0.015
+        let sl = ey - lx * 0.26
+        let sr = ey + rx * 0.26
+        let dl = (lx / 0.125) * (lx / 0.125) + (sl / 0.060) * (sl / 0.060)
+        let dr = (rx / 0.125) * (rx / 0.125) + (sr / 0.060) * (sr / 0.060)
+        let d2 = if dl < dr { dl } else { dr }
+        let glow = clamp01(eye_glow)
+        let core = if d2 < 0.30 { 1.0 } else { 0.0 }
+        let halo = clamp01(1.0 - d2 * 0.72) * glow
+        let g_amt = clamp01(core * clamp01(0.35 + glow) + halo * 0.85)
+        if g_amt > 0.10 {
+            let er = lerp_f32(0.26, 1.0, g_amt)
+            let eg = lerp_f32(0.01, 0.84, g_amt * g_amt)
+            let eb = lerp_f32(0.04, 0.88, g_amt * g_amt)
+            return (to_u8_rgb(er), to_u8_rgb(eg), to_u8_rgb(eb), 255)
+        }
+        // Pale fangs dipping from the lower visor.
+        if v >= 0.16 && v <= 0.40 {
+            let fy = (v - 0.16) / 0.24
+            let half_w = 0.060 * (1.0 - fy)
+            if f32_abs(au - 0.115) <= half_w {
+                let bone = 1.0 - fy * 0.35
+                return (to_u8_rgb(0.97 * bone), to_u8_rgb(0.86 * bone), to_u8_rgb(0.84 * bone), 255)
+            }
+        }
+        // Visor interior: near-black with a faint crimson reflection.
+        let refl = clamp01(1.0 - d2 * 0.20) * 0.10
+        return (
+            to_u8_rgb(0.065 + refl),
+            to_u8_rgb(0.008),
+            to_u8_rgb(0.020 + refl * 0.4),
+            255,
+        )
+    }
+
+    // Glowing blood-drop sigil on the chest.
+    if v >= 0.50 && v <= 0.74 && au <= 0.115 {
+        let sy = (v - 0.50) / 0.24
+        let drop_w = if sy < 0.42 { 0.085 * (sy / 0.42) } else { 0.095 * (1.0 - (sy - 0.42) / 0.58 * 0.85) }
+        if au <= drop_w {
+            let pulse = clamp01(0.75 + eye_glow * 0.25)
+            return (to_u8_rgb(1.0 * pulse), to_u8_rgb(0.78 * pulse), to_u8_rgb(0.80 * pulse), 255)
+        }
+    }
+
     (to_u8_rgb(r), to_u8_rgb(g), to_u8_rgb(b), 255)
 }
 
-/// Render the procedural Cloaked Prism Agent emblem into an RGBA8 image.Image.
+/// Render the procedural Sanguine Blood Wraith emblem into an RGBA8 image.Image.
 pub fn render_emblem_rgba(w: u32, h: u32, spec_phase: f32, eye_glow: f32) -> image.Image {
     let total = w.to_u64() * h.to_u64() * 4
     let pixels: Vec<u8> = Vec.with_capacity(total)
@@ -131,37 +188,64 @@ pub fn render_emblem_png(w: u32, h: u32, spec_phase: f32, eye_glow: f32) -> Vec<
     image.png_encode(img)?
 }
 
-/// Render a crisp vector SVG of the faceted Cloaked Prism Agent emblem.
+/// Render a crisp vector SVG of the Sanguine Blood Wraith emblem.
 pub fn render_emblem_svg(size: u32, spec_phase: f32) -> str {
     let gx = (15.0 + clamp01(spec_phase) * 70.0).to_u64()
     """
 <svg xmlns="http://www.w3.org/2000/svg" width="$size" height="$size" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="cloakL" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#48e0fc"/>
-      <stop offset="${gx}%" stop-color="#69c5f4"/>
-      <stop offset="100%" stop-color="#4078c0"/>
+    <linearGradient id="bloodLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#9f1239"/>
+      <stop offset="${gx}%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#7f0d1d"/>
     </linearGradient>
-    <linearGradient id="cloakR" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#7c8ef0"/>
-      <stop offset="${gx}%" stop-color="#a57fe4"/>
-      <stop offset="100%" stop-color="#c894eb"/>
+    <linearGradient id="bloodRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#be123c"/>
+      <stop offset="${gx}%" stop-color="#fb7185"/>
+      <stop offset="100%" stop-color="#e11d48"/>
+    </linearGradient>
+    <linearGradient id="bleedDrip" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#7f1d1d"/>
     </linearGradient>
     <radialGradient id="eyeGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#d4f6ff"/>
-      <stop offset="55%" stop-color="#48e0fc"/>
-      <stop offset="100%" stop-color="#11141e" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#fff1f2"/>
+      <stop offset="35%" stop-color="#ff5a3c"/>
+      <stop offset="100%" stop-color="#e11d48" stop-opacity="0"/>
     </radialGradient>
+    <filter id="bleedGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
   </defs>
-  <rect width="256" height="256" rx="36" fill="#0d1018"/>
-  <polygon points="128,18 28,118 46,204 128,238" fill="url(#cloakL)"/>
-  <polygon points="128,18 228,118 210,204 128,238" fill="url(#cloakR)"/>
-  <polygon points="128,18 116,96 128,108 140,96" fill="#d4f6ff" opacity="0.65"/>
-  <polygon points="72,102 184,102 174,174 128,188 82,174" fill="#11141e"/>
-  <circle cx="102" cy="134" r="18" fill="url(#eyeGlow)"/>
-  <circle cx="154" cy="134" r="18" fill="url(#eyeGlow)"/>
-  <circle cx="102" cy="134" r="6" fill="#e6fbff"/>
-  <circle cx="154" cy="134" r="6" fill="#e6fbff"/>
+  <rect width="256" height="256" rx="36" fill="#0b0204"/>
+  <circle cx="128" cy="128" r="106" fill="#4c0519" opacity="0.35"/>
+  <!-- blood-drop wraith silhouette -->
+  <path d="M128 16 C142 48 202 92 206 150 C208 192 178 226 128 238 C78 226 48 192 50 150 C54 92 114 48 128 16 Z" fill="url(#bloodLeft)"/>
+  <path d="M128 16 C142 48 202 92 206 150 C208 192 178 226 128 238 L128 16 Z" fill="url(#bloodRight)" opacity="0.92"/>
+  <path d="M128 24 C136 52 170 88 180 124" stroke="#fb7185" stroke-width="4" fill="none" opacity="0.55"/>
+  <!-- obsidian visor -->
+  <ellipse cx="128" cy="128" rx="66" ry="34" fill="#120306" stroke="#3b0712" stroke-width="3"/>
+  <!-- glowing arterial eyes -->
+  <ellipse cx="102" cy="126" rx="20" ry="10" transform="rotate(-12 102 126)" fill="url(#eyeGlow)"/>
+  <ellipse cx="154" cy="126" rx="20" ry="10" transform="rotate(12 154 126)" fill="url(#eyeGlow)"/>
+  <ellipse cx="102" cy="126" rx="10" ry="4.5" transform="rotate(-12 102 126)" fill="#fff1f2"/>
+  <ellipse cx="154" cy="126" rx="10" ry="4.5" transform="rotate(12 154 126)" fill="#fff1f2"/>
+  <!-- bleeding eye trails -->
+  <path d="M100 136 C100 152 99 166 101 180 C103 164 104 150 104 136 Z" fill="#e11d48" filter="url(#bleedGlow)"/>
+  <path d="M156 136 C156 150 155 160 153 172 C158 158 160 148 160 136 Z" fill="#e11d48" filter="url(#bleedGlow)"/>
+  <circle cx="101" cy="184" r="5" fill="#e11d48"/>
+  <!-- fangs -->
+  <polygon points="116,158 128,158 122,186" fill="#fff1f2"/>
+  <polygon points="140,158 130,158 136,190" fill="#fff1f2"/>
+  <!-- chest blood-drop sigil -->
+  <path d="M128 172 C132 182 142 190 142 200 C142 208 136 213 128 214 C120 213 114 208 114 200 C114 190 124 182 128 172 Z" fill="#ff5a3c" filter="url(#bleedGlow)" opacity="0.9"/>
+  <!-- dripping hem (graphical bleed) -->
+  <path d="M62 198 C60 212 64 224 63 236" stroke="url(#bleedDrip)" stroke-width="7" stroke-linecap="round" fill="none"/>
+  <path d="M190 196 C193 208 190 218 192 230" stroke="url(#bleedDrip)" stroke-width="6" stroke-linecap="round" fill="none"/>
+  <path d="M128 236 C126 242 128 248 129 252" stroke="#e11d48" stroke-width="8" stroke-linecap="round" fill="none"/>
+  <circle cx="63" cy="240" r="5" fill="#be123c"/>
+  <circle cx="192" cy="234" r="4.5" fill="#e11d48"/>
 </svg>
 """
 }
@@ -216,76 +300,6 @@ const BANNER_HEIGHT: u64 = 6
 const EMBLEM_CORE_X: f64 = 6.5
 const EMBLEM_CORE_Y: f64 = 5.5
 
-// 14x12 TrueColor pixel matrix compiled from radsim/assets/radsim_emblem.png
-// (Cloaked Prism Agent emblem). Flat RGBA8: a == 0 means transparent, a == 255 opaque.
-const EMBLEM_PIXELS_RGBA: [u8; 672] = [
-    // Row 0
-    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-    105,197,244,255, 97,194,244,255, 109,153,238,255, 116,155,235,255,
-    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-    // Row 1
-    0,0,0,0, 0,0,0,0, 0,0,0,0,
-    95,197,240,255, 97,195,244,255, 94,195,244,255, 95,195,245,255,
-    109,152,239,255, 114,154,239,255, 115,154,237,255, 121,148,230,255,
-    0,0,0,0, 0,0,0,0, 0,0,0,0,
-    // Row 2
-    0,0,0,0, 0,0,0,0, 0,0,0,0,
-    75,225,251,255, 87,200,246,255, 92,193,244,255, 212,246,255,255,
-    212,246,255,255, 112,152,240,255, 119,148,237,255, 138,130,229,255,
-    0,0,0,0, 0,0,0,0, 0,0,0,0,
-    // Row 3
-    0,0,0,0, 0,0,0,0,
-    93,221,245,255, 72,224,252,255, 96,199,224,255, 105,192,229,255,
-    122,206,250,255, 132,168,244,255, 123,155,226,255, 134,138,215,255,
-    145,124,229,255, 160,134,225,255,
-    0,0,0,0, 0,0,0,0,
-    // Row 4
-    0,0,0,0, 0,0,0,0,
-    79,222,250,255, 86,198,240,255,
-    17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255,
-    158,132,232,255, 165,127,228,255,
-    0,0,0,0, 0,0,0,0,
-    // Row 5 (upper glowing cyan eyes at cols 5 & 8)
-    0,0,0,0, 0,0,0,0,
-    91,202,237,255, 64,152,224,255,
-    17,20,30,255, 86,236,255,255, 17,20,30,255, 17,20,30,255, 86,236,255,255, 17,20,30,255,
-    146,118,224,255, 164,125,225,255,
-    0,0,0,0, 0,0,0,0,
-    // Row 6 (lower glowing cyan eyes at cols 5 & 8)
-    0,0,0,0,
-    95,182,228,255, 82,166,229,255, 56,105,147,255,
-    17,20,30,255, 72,224,252,255, 17,20,30,255, 17,20,30,255, 72,224,252,255, 17,20,30,255,
-    96,79,144,255, 149,116,223,255, 157,123,222,255,
-    0,0,0,0,
-    // Row 7
-    0,0,0,0, 0,0,0,0,
-    90,169,233,255, 81,150,210,255,
-    17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255, 17,20,30,255,
-    138,109,204,255, 156,122,225,255,
-    0,0,0,0, 0,0,0,0,
-    // Row 8
-    0,0,0,0,
-    81,223,248,255, 72,198,237,255, 78,157,223,255, 82,168,238,255,
-    20,24,36,255, 17,20,30,255, 17,20,30,255, 20,24,36,255,
-    156,128,232,255, 142,108,214,255, 176,126,225,255, 200,148,235,255,
-    0,0,0,0,
-    // Row 9
-    114,221,240,255, 77,223,248,255, 76,221,249,255, 80,215,250,255,
-    100,164,235,255, 102,147,229,255, 118,168,248,255, 128,140,236,255,
-    123,117,219,255, 148,124,224,255, 197,143,235,255, 198,142,235,255,
-    198,146,234,255, 194,157,226,255,
-    // Row 10
-    0,0,0,0, 0,0,0,0,
-    101,220,245,255, 87,216,249,255, 92,198,247,255, 113,160,240,255,
-    114,157,238,255, 116,127,226,255, 132,128,227,255, 184,139,234,255,
-    200,150,235,255, 202,159,235,255,
-    0,0,0,0, 0,0,0,0,
-    // Row 11
-    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-    114,158,235,255, 115,157,236,255, 113,127,223,255, 128,131,223,255,
-    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-]
-
 @derive(Copy, Eq)
 priv struct Rgb {
     r: u8
@@ -302,14 +316,16 @@ priv struct BannerPalette {
 }
 
 priv fn default_banner_palette() -> BannerPalette {
-    // Matches Python RadSim's DEFAULT_PALETTE = "soft-neon"
+    // Sanguine Blood theme: arterial crimson, ember accent, clotted muted, plasma white.
     BannerPalette {
-        primary: Rgb { r: 125, g: 211, b: 252 },
-        accent: Rgb { r: 167, g: 139, b: 250 },
-        muted: Rgb { r: 100, g: 116, b: 139 },
-        white: Rgb { r: 245, g: 248, b: 255 },
+        primary: Rgb { r: 225, g: 29, b: 72 },
+        accent: Rgb { r: 255, g: 90, b: 60 },
+        muted: Rgb { r: 120, g: 32, b: 54 },
+        white: Rgb { r: 255, g: 241, b: 242 },
     }
 }
+
+pub fn blood_theme_primary_hex() -> str { "#e11d48" }
 
 priv fn clamp01_f64(x: f64) -> f64 {
     if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
@@ -371,15 +387,17 @@ priv fn bg_ansi(c: Rgb) -> str {
 }
 
 priv fn emblem_pixel_at(x: u64, y: u64) -> Option<Rgb> {
-    let idx = (y * EMBLEM_WIDTH + x) * 4
-    if EMBLEM_PIXELS_RGBA[idx + 3] == 0 {
+    let u = ((x.to_f32() + 0.5) / EMBLEM_WIDTH.to_f32()) * 2.0 - 1.0
+    let v = ((y.to_f32() + 0.5) / (EMBLEM_ROWS * 2).to_f32()) * 2.0 - 1.0
+    let (r, g, b, a) = sample_emblem_pixel(u, v, 0.45, 1.0)
+    if a == 0 {
         return .None
     }
-    .Some(Rgb {
-        r: EMBLEM_PIXELS_RGBA[idx],
-        g: EMBLEM_PIXELS_RGBA[idx + 1],
-        b: EMBLEM_PIXELS_RGBA[idx + 2],
-    })
+    .Some(Rgb { r: r, g: g, b: b })
+}
+
+pub fn emblem_sample_rgb(u: f32, v: f32, spec: f32, eye: f32) -> (u8, u8, u8, u8) {
+    sample_emblem_pixel(u, v, spec, eye)
 }
 
 priv fn apply_emblem_pixel_lighting(
@@ -644,7 +662,7 @@ priv fn render_hairline(colors: BannerPalette, progress: f64, truecolor: bool) -
         for _ in 0..arm {
             out.push_str("─")
         }
-        out.push_str(" ◈ ")
+        out.push_str(" ◉ ")
         for _ in 0..arm {
             out.push_str("─")
         }
@@ -663,7 +681,7 @@ priv fn render_hairline(colors: BannerPalette, progress: f64, truecolor: bool) -
 
     out.push_str(" ")
     out.push_str(fg_ansi(lerp_rgb(colors.primary, colors.white, 0.45)))
-    out.push_str("◈ ")
+    out.push_str("◉ ")
 
     for i in 0..arm {
         let frac = 1.0 - (i.to_f64() / denom)
@@ -673,6 +691,45 @@ priv fn render_hairline(colors: BannerPalette, progress: f64, truecolor: bool) -
     }
 
     out.push_str(ANSI_RESET)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Public wrapper used by tests and previews for the animated graphical bleed row.
+pub fn render_blood_bleed_drips(progress: f64, truecolor: bool) -> str {
+    render_bleed_drips(default_banner_palette(), progress, truecolor)
+}
+
+/// Graphical bleed: animated blood drips hanging beneath the hairline divider.
+pub fn render_bleed_drips(colors: BannerPalette, progress: f64, truecolor: bool) -> str {
+    let total: u64 = 66
+    let p = clamp01_f64(progress)
+    let drops: [u64; 9] = [5, 10, 17, 24, 31, 39, 47, 55, 61]
+    let lens: [u64; 9] = [2, 1, 3, 2, 1, 3, 2, 1, 2]
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("  ")
+    let denom = if total > 0 { total.to_f64() } else { 1.0 }
+    for col in 0..total {
+        let drop_h: u64 = 0
+        for k in 0..9u64 {
+            if col == drops[k] && p > (k.to_f64() * 0.08) {
+                drop_h = lens[k]
+            }
+        }
+        if drop_h == 0 {
+            out.push_str(" ")
+            continue
+        }
+        let ch = if drop_h >= 3 { "▇" } else if drop_h == 2 { "▆" } else { "▄" }
+        if truecolor {
+            let t = col.to_f64() / denom
+            let shaded = if drop_h == 1 { scale_rgb(lerp_rgb(colors.primary, colors.accent, t), 0.65) } else { lerp_rgb(colors.primary, colors.accent, t) }
+            out.push_str(fg_ansi(shaded))
+            out.push_str(ch)
+            out.push_str(ANSI_RESET)
+        } else {
+            out.push_str(ch)
+        }
+    }
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
@@ -720,7 +777,7 @@ priv fn write_frame_in_place(lines: [str], move_up: u64) needs { std.sys.Stdio }
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
 }
 
-priv fn write_wordmark_frame_in_place(wordmark_lines: [str], hairline: str, move_up: u64) needs { std.sys.Stdio } {
+priv fn write_wordmark_frame_in_place(wordmark_lines: [str], hairline: str, bleed: str, move_up: u64) needs { std.sys.Stdio } {
     let wordmark_col: u64 = 2 + EMBLEM_WIDTH + GAP_WIDTH + 1
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str(SYNC_BEGIN)
@@ -733,6 +790,9 @@ priv fn write_wordmark_frame_in_place(wordmark_lines: [str], hairline: str, move
     out.push_str("\r\x1b[2K")
     out.push_str(hairline)
     out.push_str("\n")
+    out.push_str("\r\x1b[2K")
+    out.push_str(bleed)
+    out.push_str("\n")
     out.push_str(SYNC_END)
     let s = out.to_str() catch { std.Malformed { .. } => "" }
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
@@ -743,6 +803,7 @@ pub fn render_settled_banner(truecolor: bool) -> str {
     let colors = default_banner_palette()
     let lines = render_banner_frame_lines(colors, .None, 1.0, .None, truecolor, false)
     lines.push(render_hairline(colors, 1.0, truecolor))
+    lines.push(render_bleed_drips(colors, 1.0, truecolor))
     let out = std.bytes.Bytes.with_capacity(4096)
     for line in lines {
         out.push_str(line)
@@ -756,13 +817,13 @@ pub fn render_halfblock_banner_frame(_spec_phase: f32, _reveal: f32, _eye_glow: 
     render_settled_banner(true)
 }
 
-/// Play the Python-parity kinetic boot banner (radial ignition -> shutter -> specular sheen).
+/// Play the Sanguine Blood loader: radial ignition -> blood-streak shutter -> plasma sheen -> bleeding drips.
 pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let truecolor = std.sys.Stdio.is_tty(1)
     let kitty_graphics = truecolor && supports_kitty_graphics()
     let run_animation = animate && truecolor
     let colors = default_banner_palette()
-    let total_lines: u64 = BANNER_HEIGHT + 1
+    let total_lines: u64 = BANNER_HEIGHT + 2
 
     try { std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => () }
 
@@ -773,6 +834,7 @@ pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.s
         if kitty_graphics {
             let initial_frame = render_banner_frame_lines(colors, .Some(0.0), 1.0, .None, truecolor, true)
             initial_frame.push(render_hairline(colors, 0.0, truecolor))
+            initial_frame.push(render_bleed_drips(colors, 0.0, truecolor))
             write_frame_in_place(initial_frame, 0)
             let overlay = render_kitty_emblem_overlay(total_lines)
             if !overlay.is_empty() {
@@ -788,7 +850,8 @@ pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.s
                     wm_rows.push(render_wordmark_row(r, colors, .Some(reveal), .None, truecolor))
                 }
                 let hairline = render_hairline(colors, frac * 0.65, truecolor)
-                write_wordmark_frame_in_place(wm_rows, hairline, total_lines)
+                let bleed = render_bleed_drips(colors, frac * 0.9, truecolor)
+                write_wordmark_frame_in_place(wm_rows, hairline, bleed, total_lines)
                 std.sys.Clock.sleep(std.time.millis(18))
             }
 
@@ -803,7 +866,8 @@ pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.s
                     wm_rows.push(render_wordmark_row(r, colors, .None, .Some(sheen), truecolor))
                 }
                 let hairline = render_hairline(colors, hairline_prog, truecolor)
-                write_wordmark_frame_in_place(wm_rows, hairline, total_lines)
+                let bleed = render_bleed_drips(colors, 1.0, truecolor)
+                write_wordmark_frame_in_place(wm_rows, hairline, bleed, total_lines)
                 std.sys.Clock.sleep(std.time.millis(18))
             }
 
@@ -813,15 +877,17 @@ pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.s
                 final_wm.push(render_wordmark_row(r, colors, .None, .None, truecolor))
             }
             let final_hairline = render_hairline(colors, 1.0, truecolor)
-            write_wordmark_frame_in_place(final_wm, final_hairline, total_lines)
+            let final_bleed = render_bleed_drips(colors, 1.0, truecolor)
+            write_wordmark_frame_in_place(final_wm, final_hairline, final_bleed, total_lines)
         } else {
             let first_paint = true
 
-            // Stage 1: Prism radial core ignition (10 frames, ~180ms)
+            // Stage 1: Blood radial core ignition (10 frames, ~180ms)
             for step in 0..10u64 {
                 let glow = ease_out_cubic((step + 1).to_f64() / 10.0)
                 let frame = render_banner_frame_lines(colors, .Some(0.0), glow, .None, truecolor, false)
                 frame.push(render_hairline(colors, 0.0, truecolor))
+                frame.push(render_bleed_drips(colors, glow * 0.6, truecolor))
                 write_frame_in_place(frame, if first_paint { 0 } else { total_lines })
                 first_paint = false
                 std.sys.Clock.sleep(std.time.millis(18))
@@ -833,6 +899,7 @@ pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.s
                 let reveal = wordmark_start + frac * (BANNER_WIDTH.to_f64() - wordmark_start + 3.0)
                 let frame = render_banner_frame_lines(colors, .Some(reveal), 1.0, .None, truecolor, false)
                 frame.push(render_hairline(colors, frac * 0.65, truecolor))
+                frame.push(render_bleed_drips(colors, frac * 0.9, truecolor))
                 write_frame_in_place(frame, total_lines)
                 std.sys.Clock.sleep(std.time.millis(18))
             }
@@ -845,6 +912,7 @@ pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.s
                 let hairline_prog = if hp > 1.0 { 1.0 } else { hp }
                 let frame = render_banner_frame_lines(colors, .None, 1.0, .Some(sheen), truecolor, false)
                 frame.push(render_hairline(colors, hairline_prog, truecolor))
+                frame.push(render_bleed_drips(colors, 1.0, truecolor))
                 write_frame_in_place(frame, total_lines)
                 std.sys.Clock.sleep(std.time.millis(18))
             }
@@ -852,6 +920,7 @@ pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.s
             // Final crisp settled frame
             let final_frame = render_banner_frame_lines(colors, .None, 1.0, .None, truecolor, false)
             final_frame.push(render_hairline(colors, 1.0, truecolor))
+            final_frame.push(render_bleed_drips(colors, 1.0, truecolor))
             write_frame_in_place(final_frame, total_lines)
         }
 
@@ -859,6 +928,7 @@ pub fn play_boot_banner(animate: bool) needs { std.sys.Stdio, std.sys.Env, std.s
     } else {
         let final_frame = render_banner_frame_lines(colors, .None, 1.0, .None, truecolor, kitty_graphics)
         final_frame.push(render_hairline(colors, 1.0, truecolor))
+        final_frame.push(render_bleed_drips(colors, 1.0, truecolor))
         let out = std.bytes.Bytes.with_capacity(4096)
         for line in final_frame {
             out.push_str(line)
@@ -882,7 +952,7 @@ pub fn print_compact_header(cfg: Config) needs { std.sys.Stdio } {
     let mode_tag = if cfg.safe_mode { "safe" } else { "direct" }
     let colors = default_banner_palette()
     let mark = if std.sys.Stdio.is_tty(1) {
-        let glyphs: [str; 8] = ["◈", " ", "R", "A", "D", "S", "I", "M"]
+        let glyphs: [str; 8] = ["◉", " ", "R", "A", "D", "S", "I", "M"]
         let out = std.bytes.Bytes.with_capacity(256)
         for i in 0..8u64 {
             let rgb = lerp_rgb(colors.primary, colors.accent, i.to_f64() / 7.0)
@@ -890,9 +960,9 @@ pub fn print_compact_header(cfg: Config) needs { std.sys.Stdio } {
             out.push_str(glyphs[i])
         }
         out.push_str(ANSI_RESET)
-        out.to_str() catch { std.Malformed { .. } => "◈ RADSIM" }
+        out.to_str() catch { std.Malformed { .. } => "◉ RADSIM" }
     } else {
-        "◈ RADSIM"
+        "◉ RADSIM"
     }
     let line = "$mark · v$VERSION · ${cfg.provider.as_str()}/${cfg.model} ($mode_tag)\n"
     try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => () }
@@ -906,9 +976,9 @@ pub fn render_progress_bar(ratio: f32, width: u64) -> str {
     for i in 0..width {
         if i < filled {
             let t = if width > 1 { i.to_f32() / (width - 1).to_f32() } else { 0.0 }
-            let cr = to_u8_rgb(lerp_f32(0.28, 0.78, t))
-            let cg = to_u8_rgb(lerp_f32(0.88, 0.50, t))
-            let cb = to_u8_rgb(lerp_f32(0.99, 0.94, t))
+            let cr = to_u8_rgb(lerp_f32(0.72, 1.00, t))
+            let cg = to_u8_rgb(lerp_f32(0.05, 0.35, t))
+            let cb = to_u8_rgb(lerp_f32(0.16, 0.24, t))
             out.push("\x1b[38;2;$cr;$cg;${cb}m━\x1b[0m")
         } else {
             out.push("\x1b[2m─\x1b[0m")
@@ -927,7 +997,7 @@ pub fn render_sparkline(values: [u64]) -> str {
     for v in values {
         if v > max_v { max_v = v }
     }
-    let out = "\x1b[38;2;72;224;252m"
+    let out = "\x1b[38;2;225;29;72m"
     for v in values {
         let idx = (v * 7) / max_v
         let clamped = if idx > 7 { 7 } else { idx }
@@ -969,7 +1039,7 @@ pub fn render_usage_meter(input_tokens: u64, output_tokens: u64, history: [u64],
     let ratio = clamp01(total.to_f32() / 128000.0)
     let bar = render_progress_bar(ratio, 16)
     let speed = if tokens_per_sec >= 1.0 {
-        " \x1b[38;2;72;224;252m${format_rate(tokens_per_sec)} tok/s\x1b[0m"
+        " \x1b[38;2;255;90;60m${format_rate(tokens_per_sec)} tok/s\x1b[0m"
     } else {
         ""
     }
@@ -979,35 +1049,40 @@ pub fn render_usage_meter(input_tokens: u64, output_tokens: u64, history: [u64],
 
 /// Motion-eased spinner glyph for active tool/API work.
 pub fn spinner_frame(tick: u64) -> str {
-    let frames: [str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
+    // Blood pump cycle: droplet swells, pulses bright crimson, then recedes.
+    let frames: [str; 8] = ["○", "◌", "◍", "◉", "●", "◉", "◍", "◌"]
     let u = (tick % 16).to_f32() / 16.0
     let eased = motion.ease_at(motion.Ease.glide(), u)
     let idx = ((eased * 8.0).to_u64()) % 8
-    "\x1b[38;2;72;224;252m${frames[idx]}\x1b[0m"
+    let pulse = 0.55 + 0.45 * eased
+    let r = to_u8_rgb(pulse)
+    let g = to_u8_rgb(0.08 + 0.28 * eased)
+    let b = to_u8_rgb(0.16 + 0.10 * eased)
+    "\x1b[38;2;$r;$g;${b}m${frames[idx]}\x1b[0m"
 }
 
 /// Box-drawn live task/activity panel.
 pub fn render_task_panel(todos: [TodoItem]) -> str {
     if todos.is_empty() {
-        return "  \x1b[2m╭─ Tasks ─────────────────────────╮\x1b[0m\n  \x1b[2m│ (no active tasks)               │\x1b[0m\n  \x1b[2m╰─────────────────────────────────╯\x1b[0m\n"
+        return "  \x1b[38;2;225;29;72m╭─ Tasks ─────────────────────────╮\x1b[0m\n  \x1b[2m│ (no active tasks)               │\x1b[0m\n  \x1b[38;2;225;29;72m╰─────────────────────────────────╯\x1b[0m\n"
     }
     let done: u64 = 0
     for t in todos {
         if t.status == "completed" { done += 1 }
     }
     let ratio = done.to_f32() / todos.len().to_f32()
-    let out = "  \x1b[36m╭─ Tasks ($done/${todos.len()}) ${render_progress_bar(ratio, 12)}\x1b[0m\n"
+    let out = "  \x1b[38;2;225;29;72m╭─ Tasks ($done/${todos.len()}) ${render_progress_bar(ratio, 12)}\x1b[0m\n"
     for t in todos {
         let icon = if t.status == "completed" {
             "\x1b[32m✓\x1b[0m"
         } else if t.status == "in_progress" {
-            "\x1b[36m▶\x1b[0m"
+            "\x1b[38;2;255;90;60m▶\x1b[0m"
         } else {
             "\x1b[2m○\x1b[0m"
         }
-        out.push("  \x1b[36m│\x1b[0m $icon ${t.id}. ${t.description}\n")
+        out.push("  \x1b[38;2;225;29;72m│\x1b[0m $icon ${t.id}. ${t.description}\n")
     }
-    out.push("  \x1b[36m╰────────────────────────────────────────\x1b[0m\n")
+    out.push("  \x1b[38;2;225;29;72m╰────────────────────────────────────────\x1b[0m\n")
     out
 }
 
@@ -1024,8 +1099,8 @@ pub fn build_scene_plan_json(total_frames: u64, fps_val: u32) -> str {
     b.push_str("    {\"id\": 0, \"name\": \"obsidian_prism_emblem\", \"x\": 0.0}\n")
     b.push_str("  ],\n")
     b.push_str("  \"beats\": [\n")
-    b.push_str("    {\"index\": 0, \"id\": \"emblem_reveal\", \"zone\": 0, \"start_frame\": 0, \"end_frame\": ${total_frames / 2}},\n")
-    b.push_str("    {\"index\": 1, \"id\": \"specular_sweep\", \"zone\": 0, \"start_frame\": ${total_frames / 2}, \"end_frame\": $total_frames}\n")
+    b.push_str("    {\"index\": 0, \"id\": \"blood_bleed_reveal\", \"zone\": 0, \"start_frame\": 0, \"end_frame\": ${total_frames / 2}},\n")
+    b.push_str("    {\"index\": 1, \"id\": \"plasma_sheen_sweep\", \"zone\": 0, \"start_frame\": ${total_frames / 2}, \"end_frame\": $total_frames}\n")
     b.push_str("  ],\n")
     b.push_str("  \"frames\": [\n")
 
