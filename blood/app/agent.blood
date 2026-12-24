@@ -12,10 +12,53 @@ pub struct AgentSession {
     pub total_output_tokens: u64 = 0
     pub turn_token_history: Vec<u64> = []
     pub api_calls: u64 = 0
+    pub last_turn_output_tokens: u64 = 0
+    pub last_turn_ms: u64 = 0
+    pub last_tokens_per_sec: f32 = 0.0
 }
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn toggle_reasoning_value(current: bool, raw: str) -> Option<bool> {
+    let lower = to_ascii_lower(raw.trim())
+    if lower == "toggle" { return .Some(!current) }
+    parse_bool_toggle(raw)
+}
+
+pub fn apply_reasoning_toggle(current: bool, raw: str) -> Option<bool> {
+    toggle_reasoning_value(current, raw)
+}
+
+pub fn apply_config_switch(
+    mut sess: AgentSession,
+    provider_name: str,
+    base_url: str,
+    model: str,
+    api_key_opt: Option<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if provider_name.trim().is_empty() { return false }
+    if provider_from_str(provider_name) is .Some(p) {
+        sess.cfg.provider = p
+        if !base_url.trim().is_empty() { sess.cfg.base_url = base_url.clone() }
+        if !model.trim().is_empty() { sess.cfg.model = model.clone() }
+        if api_key_opt is .Some(k) {
+            sess.cfg.api_key = k.clone()
+        } else {
+            sess.cfg.api_key = resolve_api_key_for_provider(p)
+        }
+        sess.tools_json = build_tools_json(p == .Claude)
+        sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
+        if radsim_config_dir() is .Some(dir) {
+            let _ok = update_settings_json_at(dir, [
+                JsonFieldPair { key: "last_provider", raw_value: json_quote(p.as_str()) },
+                JsonFieldPair { key: "last_model", raw_value: json_quote(sess.cfg.model.clone()) },
+            ])
+        }
+        return true
+    }
+    false
 }
 
 /// Run one user turn through the tool-calling agent loop until the model finishes
@@ -26,6 +69,15 @@ pub fn run_agent_turn(
     print_mode: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client } {
     sess.messages.push(ChatMessage { role: "user", content: user_input.clone() })
+    let turn_start_ns = std.sys.Clock.now()
+    sess.last_turn_output_tokens = 0
+    sess.last_turn_ms = 0
+    sess.last_tokens_per_sec = 0.0
+
+    // Automatic BBB recall at turn start and before tool calls; pending recalls
+    // are injected into the next model request. Failures never block the turn.
+    let turn_memory_ctx = auto_memory_context(user_input.clone())
+    let pending_memory_ctx = ""
 
     let step: u64 = 0
     while step < sess.cfg.max_turns {
@@ -34,11 +86,33 @@ pub fn run_agent_turn(
             write_stdout("  $spin \x1b[2mthinking (${sess.cfg.model})...\x1b[0m\r")
         }
 
-        let resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages, sess.tools_json, !print_mode)
+        let skill_ctx = render_skill_context(user_input.clone(), 3)
+        let eff_sys = sess.system_prompt.clone()
+        if !skill_ctx.is_empty() {
+            eff_sys.push("\n\n")
+            eff_sys.push(skill_ctx)
+        }
+        if !turn_memory_ctx.is_empty() {
+            eff_sys.push("\n\n")
+            eff_sys.push(turn_memory_ctx.clone())
+        }
+        if !pending_memory_ctx.is_empty() && pending_memory_ctx != turn_memory_ctx {
+            eff_sys.push("\n\n")
+            eff_sys.push(pending_memory_ctx.clone())
+        }
+        if sess.cfg.teach_mode && !eff_sys.contains("Teach mode is ON") {
+            eff_sys.push("\n\n## Teach mode is ON. Explain what you are doing and why as you work, annotate important edits, and keep the user oriented.")
+        }
+
+        let t0 = std.sys.Clock.now()
+        let resp = send_chat_request(sess.cfg, eff_sys.clone(), sess.messages, sess.tools_json, !print_mode)
         sess.api_calls += 1
+        sess.last_turn_ms += (std.sys.Clock.now() - t0) / 1_000_000
         if resp.error is .Some(_) && resp.stop_reason == "error" {
-            resp = send_chat_request(sess.cfg, sess.system_prompt, sess.messages, sess.tools_json, !print_mode)
+            let rt0 = std.sys.Clock.now()
+            resp = send_chat_request(sess.cfg, eff_sys.clone(), sess.messages, sess.tools_json, !print_mode)
             sess.api_calls += 1
+            sess.last_turn_ms += (std.sys.Clock.now() - rt0) / 1_000_000
         }
 
         if !print_mode && !sess.cfg.quiet && !resp.streamed {
@@ -55,6 +129,10 @@ pub fn run_agent_turn(
         let turn_toks = resp.usage.input_tokens + resp.usage.output_tokens
         if turn_toks > 0 {
             sess.turn_token_history.push(turn_toks)
+        }
+        sess.last_turn_output_tokens += resp.usage.output_tokens
+        if sess.last_turn_ms >= 100 && sess.last_turn_output_tokens > 0 {
+            sess.last_tokens_per_sec = sess.last_turn_output_tokens.to_f32() / (sess.last_turn_ms.to_f32() / 1000.0)
         }
 
         // Record assistant message
@@ -73,9 +151,21 @@ pub fn run_agent_turn(
                 }
             }
             if !print_mode && !sess.cfg.quiet && (sess.total_input_tokens + sess.total_output_tokens) > 0 {
-                write_stdout("${render_usage_meter(sess.total_input_tokens, sess.total_output_tokens, sess.turn_token_history)}\n")
+                write_stdout("${render_usage_meter(sess.total_input_tokens, sess.total_output_tokens, sess.turn_token_history, sess.last_tokens_per_sec)}\n")
+            }
+            let elapsed_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000
+            let learned = learn_from_turn(user_input.clone(), sess.messages, elapsed_ms)
+            if !learned.is_empty() && !print_mode && !sess.cfg.quiet && sess.cfg.verbose {
+                write_stdout("  \x1b[2mlearned skill: $learned\x1b[0m\n")
             }
             return true
+        }
+
+        // Always check BBB immediately before executing tool calls. Recalled
+        // memories are queued for injection into the next model request.
+        let pretool_ctx = auto_memory_context_for_tools(user_input.clone(), resp.tool_calls.clone())
+        if !pretool_ctx.is_empty() {
+            pending_memory_ctx = pretool_ctx
         }
 
         // Print any intermediate assistant commentary before tool execution
@@ -111,6 +201,11 @@ pub fn run_agent_turn(
                 if tc.name == "todo_write" {
                     write_stdout(render_task_panel(sess.tool_state.todos))
                 }
+            }
+
+            let switched = apply_config_switch(mut sess, res.switch_provider.clone(), res.switch_base_url.clone(), res.switch_model.clone(), res.switch_api_key.clone())
+            if switched && !print_mode {
+                write_stdout("  \x1b[38;2;72;224;252m↻\x1b[0m Now using ${sess.cfg.provider.as_str()} / ${sess.cfg.model} at ${sess.cfg.base_url}\n")
             }
 
             sess.messages.push(ChatMessage {
@@ -184,10 +279,267 @@ priv fn choose_model_for_provider(provider: Provider) -> Option<str> needs { std
     .Some(trimmed.clone())
 }
 
+/// Render the current session transcript as markdown (used by /export).
+pub fn render_transcript_markdown(sess: AgentSession) -> str {
+    let out = "# RadSim Transcript\n\n"
+    out.push("- Session: ${sess.session_id}\n")
+    out.push("- Provider: ${sess.cfg.provider.as_str()}\n")
+    out.push("- Model: ${sess.cfg.model}\n")
+    out.push("- Working directory: ${sess.cwd}\n\n")
+    for m in sess.messages {
+        out.push("## ${m.role}\n\n")
+        let trimmed = m.content.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+            out.push("\n")
+        } else if m.role == "assistant" && !m.tool_calls.is_empty() {
+            out.push("(tool calls only)\n")
+        } else if m.content.is_empty() {
+            out.push("(empty)\n")
+        } else {
+            out.push(m.content)
+            out.push("\n")
+        }
+        if !m.tool_calls.is_empty() {
+            out.push("\nTool calls:\n")
+            for tc in m.tool_calls {
+                out.push("- ${tc.name} ${tc.arguments}\n")
+            }
+        }
+        if !m.tool_call_id.is_empty() {
+            out.push("\nTool call id: ${m.tool_call_id}\n")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Scan messages backwards for the last file written or edited by a tool call.
+pub fn last_written_file_path(messages: [ChatMessage]) -> str {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i]
+        if m.role == "assistant" {
+            let j = m.tool_calls.len()
+            while j > 0 {
+                j -= 1
+                let tc = m.tool_calls[j]
+                if tc.name == "write_file" || tc.name == "replace_in_file" || tc.name == "multi_edit" {
+                    let cur = std.json.Cursor.new(tc.arguments)
+                    let path = cur.str_or("file_path", "") catch { std.json.Bad { .. } => "" }
+                    if !path.trim().is_empty() {
+                        return path.trim().clone()
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Return the most recent non-empty assistant message text.
+pub fn last_assistant_text(messages: [ChatMessage]) -> str {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].role == "assistant" && !messages[i].content.trim().is_empty() {
+            return messages[i].content.trim().clone()
+        }
+    }
+    ""
+}
+
+pub fn plan_prompt_for(task: str) -> str {
+    "Create a concise, concrete step-by-step plan for the task below. Inspect files with read-only tools if helpful, but do not modify anything until the user confirms the plan.\n\nTask: ${task.trim()}"
+}
+
+priv fn split_slash_token(raw: str) -> (str, str) {
+    let t = raw.trim()
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            let first = t[0..i].clone()
+            let second = t[(i + 1)..].trim().clone()
+            return (first, second)
+        }
+        i += 1
+    }
+    (t.clone(), "")
+}
+
+priv fn on_off_label(v: bool) -> str {
+    if v { "ON" } else { "OFF" }
+}
+
+priv fn is_valid_settings_key(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn save_setting(key: str, raw_value: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if radsim_config_dir() is .Some(dir) {
+        return update_settings_json_at(dir, [
+            JsonFieldPair { key: key.clone(), raw_value: raw_value.clone() },
+        ])
+    }
+    false
+}
+
+priv fn stub_command_human_name(cmd: str) -> str {
+    if cmd == "/subagent" || cmd == "/sub" { return "Subagents" }
+    if cmd == "/background" || cmd == "/bg" { return "Background tasks" }
+    if cmd == "/job" || cmd == "/jobs" || cmd == "/cron" { return "Job/cron scheduling" }
+    if cmd == "/mcp" { return "MCP" }
+    if cmd == "/telegram" || cmd == "/tg" { return "Telegram integration" }
+    if cmd == "/live" { return "Live mode" }
+    if cmd == "/awake" || cmd == "/caffeinate" { return "Awake/caffeinate" }
+    if cmd == "/sandbox" { return "Sandboxing" }
+    if cmd == "/panning" || cmd == "/pan" { return "Panning" }
+    if cmd == "/complexity" || cmd == "/cx" { return "Complexity analysis" }
+    if cmd == "/stress" || cmd == "/adversarial" { return "Stress/adversarial review" }
+    if cmd == "/archaeology" || cmd == "/arch" { return "Archaeology" }
+    if cmd == "/dead" { return "Dead code scan" }
+    if cmd == "/hook" || cmd == "/hooks" { return "Hooks" }
+    if cmd == "/trust" { return "Trust controls" }
+    ""
+}
+
+pub fn render_slash_help(topic: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    render_slash_help_at(topic, commands_file_path())
+}
+
+pub fn render_slash_help_at(topic: str, commands_file: str) -> str needs { std.sys.Fs } {
+    let titles: Vec<str> = []
+    let bodies: Vec<str> = []
+
+    titles.push("Core & session")
+    bodies.push("""
+    /help, /h, /?              Show this help (optionally one topic)
+    /commands, /cmds           List slash commands
+    /exit, /quit, /q           Save session and exit
+    /clear, /c, /new, /fresh   Clear messages, turn stats, and todos (keeps learned skills)
+    /save                      Save session JSON now
+    /resume [id|latest]        Resume a saved session (latest for this directory by default)
+    /export [path]             Export transcript markdown (default ~/.radsim/exports/)
+    /copy, /cp                 Copy last assistant response to clipboard
+    /undo                      Show undo availability (not available yet)
+    /kill, /stop, /abort       Stop active turn (between turns)
+""")
+
+    titles.push("Providers, models & auth")
+    bodies.push("""
+    /model [ID], /models       Pick or switch the active model
+    /provider [NAME], /switch, /swap  Switch provider (openrouter, openai, claude, runpod) and model
+    /login [provider]          Store/update a provider API key in ~/.radsim/.env
+    /logout [provider]         Remove a provider API key from ~/.radsim/.env
+    /free                      Switch to OpenRouter's free DeepSeek V4.1 Flash model
+    /ratelimit [N], /rl, /limit  Show or set max turns per request (5..500, default 50)
+""")
+
+    titles.push("Modes, reasoning & appearance")
+    bodies.push("""
+    /reasoning [on|off|toggle] Show or hide live reasoning traces
+    /thinking [low|medium|high] Show or set reasoning effort
+    /teach, /t                 Toggle teach mode (explains what and why while working)
+    /direct                    Turn off safe mode confirmations
+    /safe                      Enable safe mode confirmations
+    /auto [on|off]             Toggle auto-confirm for actions
+    /modes                     Show active modes and limits
+    /settings [key value], /set  Show settings or set a key
+    /theme [key], /palette     Show or set theme palette
+    /font [key], /glyphs       Show or set font/glyph profile
+    /animations [level], /anim Show or set animation level (full|subtle|off)
+    /banner                    Replay animated procedural banner
+    /setup, /onboarding        Re-run the interactive setup wizard
+    /show                      Show last file written or edited this session
+""")
+
+    titles.push("Tools, memory & learning")
+    bodies.push("""
+    /tools                     List available tools
+    /cost, /usage              Show API calls, token usage meter and sparkline
+    /tasks                     Show live task panel
+    /memory [query], /mem      Show BBB memory stats or recall memories
+    /skills [list|stats|forget Q]  Show, search, or forget learned procedures
+    /self [status|check|test|build], /selfmod  Inspect or rebuild RadSim Blood
+    /evolve [status]           Show learned-skills and RunPod wiring status
+    /stats                     Show API calls, usage, and learned-skills summary
+    /reset skills              Clear learned skills (never clears BBB memory)
+    /good, /+                  Record feedback: last response was good
+    /improve, /-               Record feedback: last response can improve
+""")
+
+    titles.push("RunPod, planning & custom commands")
+    bodies.push("""
+    /runpod [status|list|models|deploy M|connect POD|use URL M|stop POD|terminate POD]  Connect a RunPod/self-hosted GPU
+    /plan <task>, /p <task>    Ask for a read-only step-by-step plan before edits
+    /cmd [list|create <name> <prompt>|create <name> | <description> | <prompt>|show <name>|delete <name>|run <name> [args...]]  Manage custom slash commands
+""")
+
+    titles.push("Custom commands")
+    bodies.push(render_custom_commands_at(commands_file))
+
+    titles.push("Not ported yet (graceful stubs)")
+    bodies.push("""
+    /subagent, /sub            /background, /bg           /job, /jobs, /cron
+    /mcp                       /telegram, /tg             /live
+    /awake, /caffeinate        /sandbox                   /panning, /pan
+    /complexity, /cx           /stress, /adversarial      /archaeology, /arch
+    /dead                      /hook, /hooks              /trust
+""")
+
+    titles.push("Notes")
+    bodies.push("""
+    Learned skills and custom slash commands persist across sessions (~/.radsim).
+    The agent can create a custom command for you when asked, or use /cmd create <name> <prompt>.
+""")
+
+    let filter = to_ascii_lower(topic.trim())
+    let out = ""
+    for i in 0..titles.len() {
+        let title = titles[i]
+        let body = bodies[i].trim()
+        if !filter.is_empty() {
+            let in_title = to_ascii_lower(title).contains(filter)
+            let in_body = to_ascii_lower(body).contains(filter)
+            if !in_title && !in_body {
+                continue
+            }
+        }
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push("  ${title}\n")
+        out.push(body)
+        if !body.ends_with("\n") {
+            out.push("\n")
+        }
+    }
+    if out.is_empty() {
+        return "  No help topic matched '${topic.trim()}'. Run /help for all commands.\n"
+    }
+    out
+}
+
 /// Handle interactive slash commands. Returns `false` to exit the REPL.
 pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let trimmed = line.trim()
-    if trimmed == "/exit" || trimmed == "/quit" || trimmed == "/q" {
+    let (cmd_raw, rest) = split_slash_token(trimmed)
+    let cmd = to_ascii_lower(cmd_raw)
+
+    if cmd == "/exit" || cmd == "/quit" || cmd == "/q" {
         let sd = SessionData {
             id: sess.session_id.clone(),
             provider: sess.cfg.provider.as_str(),
@@ -204,62 +556,27 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         return false
     }
 
-    if trimmed == "/help" || trimmed == "/h" {
-        write_stdout("""
-  Slash commands:
-    /help              Show this help
-    /model [ID]        Pick or switch the active model
-    /provider [NAME]   Switch provider (openrouter, openai, claude, runpod) and model
-    /tools             List available tools
-    /cost, /usage      Show token usage meter & sparkline
-    /tasks             Show live task panel
-    /memory [query]    Show BBB memory stats or recall memories
-    /self [status|check|test|build]  Inspect or rebuild RadSim Blood itself
-    /clear             Clear conversation history
-    /save              Save session JSON now
-    /setup, /onboarding Re-run the interactive setup wizard
-    /banner            Replay animated procedural banner
-    /exit, /quit       Save session and exit
-""")
-        return true
-    }
-
-    if trimmed == "/memory" || trimmed.starts_with("/memory ") {
-        let rest = if trimmed.len() > 7 { trimmed[7..].trim() } else { "" }
-        let args_json = if rest.is_empty() {
-            "{\"action\":\"stats\"}"
-        } else {
-            "{\"action\":\"recall\",\"query\":${json_quote(rest)}}"
+    if cmd == "/help" || cmd == "/h" || cmd == "/?" || cmd == "/commands" || cmd == "/cmds" {
+        let text = render_slash_help(rest)
+        write_stdout(text)
+        if !text.ends_with("\n") {
+            write_stdout("\n")
         }
-        let res = run_memory_tool(args_json, sess.cwd)
-        write_stdout(res.output)
-        if !res.output.ends_with("\n") { write_stdout("\n") }
         return true
     }
 
-    if trimmed == "/self" || trimmed.starts_with("/self ") {
-        let action = if trimmed.len() > 5 { trimmed[5..].trim() } else { "" }
-        let res = run_blood_self(action, sess.cwd)
-        write_stdout(res.output)
-        if !res.output.ends_with("\n") { write_stdout("\n") }
-        return true
-    }
-
-    if trimmed == "/clear" {
+    if cmd == "/clear" || cmd == "/c" || cmd == "/new" || cmd == "/fresh" {
         sess.messages.clear()
         sess.turn_token_history.clear()
+        sess.last_turn_output_tokens = 0
+        sess.last_turn_ms = 0
+        sess.last_tokens_per_sec = 0.0
+        sess.tool_state = ToolState {}
         write_stdout("  \x1b[32m✓\x1b[0m Conversation cleared.\n")
         return true
     }
 
-    if trimmed == "/model" || trimmed == "/models" || trimmed.starts_with("/model ") || trimmed.starts_with("/models ") {
-        let rest = if trimmed.starts_with("/models") {
-            if trimmed.len() > 7 { trimmed[7..].trim() } else { "" }
-        } else if trimmed.len() > 6 {
-            trimmed[6..].trim()
-        } else {
-            ""
-        }
+    if cmd == "/model" || cmd == "/models" {
         if rest.is_empty() {
             write_stdout("  Active: ${sess.cfg.provider.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m\n")
             if choose_model_for_provider(sess.cfg.provider) is .Some(m) {
@@ -277,14 +594,13 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         return true
     }
 
-    if trimmed == "/provider" || trimmed.starts_with("/provider ") {
-        let rest = if trimmed.len() > 9 { trimmed[9..].trim() } else { "" }
+    if cmd == "/provider" || cmd == "/switch" || cmd == "/swap" {
         let target: Option<Provider> = if !rest.is_empty() {
             parse_provider_name(rest)
         } else {
             write_stdout("  Select provider:\n    1. OpenRouter (default)\n    2. OpenAI\n    3. Claude (Anthropic)\n    4. RunPod / local vLLM\n  Enter 1-4: ")
-            let line = read_stdin_line()
-            parse_provider_name(line)
+            let line_in = read_stdin_line()
+            parse_provider_name(line_in)
         }
         if target is .Some(p) {
             sess.cfg.provider = p
@@ -304,7 +620,553 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         return true
     }
 
-    if trimmed == "/tools" {
+    if cmd == "/login" {
+        let target: Option<Provider> = if !rest.is_empty() {
+            parse_provider_name(rest)
+        } else {
+            write_stdout("  Select provider:\n    1. openrouter\n    2. openai\n    3. claude\n    4. runpod\n  Enter 1-4: ")
+            let line_in = read_stdin_line()
+            parse_provider_name(line_in)
+        }
+        if target is .None {
+            write_stdout("  Unknown provider. Choices: openrouter, openai, claude, runpod.\n")
+            return true
+        }
+        let .Some(prov) = target else {
+            return true
+        }
+        write_stdout("  API key: ")
+        let key_line = read_stdin_line()
+        let key = key_line.trim().clone()
+        if key.is_empty() {
+            write_stdout("  Cancelled.\n")
+            return true
+        }
+        if !is_valid_api_key_value(key) {
+            write_stdout("  Invalid API key value; cancelled.\n")
+            return true
+        }
+        if radsim_config_dir() is .Some(dir) {
+            let dotenv = read_dotenv_at(dir)
+            let existing_provider = dotenv.get_cloned("RADSIM_PROVIDER") ?? ""
+            let existing_model = dotenv.get_cloned("RADSIM_MODEL") ?? ""
+            let model_for_env = if !existing_model.trim().is_empty() && to_ascii_lower(existing_provider.trim()) == prov.as_str() {
+                existing_model.clone()
+            } else {
+                default_model_for(prov)
+            }
+            if !write_env_file_at(dir, prov.as_str(), model_for_env.clone(), key) {
+                write_stdout("  Failed to save API key to ~/.radsim/.env.\n")
+                return true
+            }
+            sess.cfg.provider = prov
+            sess.cfg.api_key = key
+            sess.cfg.base_url = resolve_base_url_for_provider(prov)
+            sess.cfg.model = model_for_env
+            sess.tools_json = build_tools_json(prov == .Claude)
+            sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
+            persist_model_selection(prov, sess.cfg.model)
+            write_stdout("  \x1b[32m✓\x1b[0m Logged in to ${prov.as_str()} / \x1b[36m${sess.cfg.model}\x1b[0m; API key saved to ~/.radsim/.env (0600).\n")
+        } else {
+            write_stdout("  Cannot save API key: HOME is not set.\n")
+        }
+        return true
+    }
+
+    if cmd == "/logout" {
+        let target: Option<Provider> = if !rest.is_empty() {
+            parse_provider_name(rest)
+        } else {
+            write_stdout("  Select provider:\n    1. openrouter\n    2. openai\n    3. claude\n    4. runpod\n  Enter 1-4: ")
+            let line_in = read_stdin_line()
+            parse_provider_name(line_in)
+        }
+        if target is .None {
+            write_stdout("  Unknown provider. Choices: openrouter, openai, claude, runpod.\n")
+            return true
+        }
+        let .Some(prov) = target else {
+            return true
+        }
+        if radsim_config_dir() is .Some(dir) {
+            let dotenv = read_dotenv_at(dir)
+            let env_var = provider_env_var(prov)
+            let remaining: Vec<EnvKeyPair> = []
+            let had = false
+            for pair in collect_preserved_keys(dotenv) {
+                if pair.key == env_var {
+                    had = true
+                } else {
+                    remaining.push(pair.clone())
+                }
+            }
+            let existing_provider = dotenv.get_cloned("RADSIM_PROVIDER") ?? ""
+            let existing_model = dotenv.get_cloned("RADSIM_MODEL") ?? ""
+            let prov_for_env = if !existing_provider.trim().is_empty() {
+                existing_provider.clone()
+            } else {
+                sess.cfg.provider.as_str().clone()
+            }
+            let model_for_env = if !existing_model.trim().is_empty() {
+                existing_model.clone()
+            } else {
+                sess.cfg.model.clone()
+            }
+            let content = render_env_file_final(prov_for_env, model_for_env, remaining)
+            try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+            let env_path = std.path.join(dir, ".env")
+            if write_secure_file_0600(env_path, content) {
+                if sess.cfg.provider == prov {
+                    sess.cfg.api_key = ""
+                }
+                if had {
+                    write_stdout("  \x1b[32m✓\x1b[0m Logged out of ${prov.as_str()}; removed $env_var from ~/.radsim/.env.\n")
+                } else {
+                    write_stdout("  \x1b[32m✓\x1b[0m No $env_var was stored for ${prov.as_str()}; ~/.radsim/.env unchanged.\n")
+                }
+            } else {
+                write_stdout("  Failed to update ~/.radsim/.env.\n")
+            }
+        } else {
+            write_stdout("  Cannot update ~/.radsim/.env: HOME is not set.\n")
+        }
+        return true
+    }
+
+    if cmd == "/free" {
+        sess.cfg.provider = .OpenRouter
+        sess.cfg.model = "deepseek/deepseek-v4.1-flash"
+        sess.cfg.api_key = resolve_api_key_for_provider(.OpenRouter)
+        sess.cfg.base_url = resolve_base_url_for_provider(.OpenRouter)
+        sess.tools_json = build_tools_json(false)
+        sess.system_prompt = build_system_prompt(sess.cfg, sess.cwd)
+        persist_model_selection(.OpenRouter, sess.cfg.model)
+        write_stdout("  \x1b[32m✓\x1b[0m Switched to OpenRouter / \x1b[36m${sess.cfg.model}\x1b[0m (cheapest/free model).\n")
+        write_stdout("  Note: this model requires OPENROUTER_API_KEY (use /login openrouter to store one).\n")
+        return true
+    }
+
+    if cmd == "/ratelimit" || cmd == "/rl" || cmd == "/limit" {
+        if rest.is_empty() {
+            write_stdout("  Max turns per request: \x1b[36m${sess.cfg.max_turns}\x1b[0m\n")
+            write_stdout("  Usage: /ratelimit <N> (5..500, default 50)\n")
+            return true
+        }
+        if parse_u64_digits(rest.trim()) is .Some(n) {
+            let clamped = if n < 5u64 {
+                5u64
+            } else if n > 500u64 {
+                500u64
+            } else {
+                n
+            }
+            sess.cfg.max_turns = clamped
+            if save_setting("max_turns", "$clamped") {
+                write_stdout("  \x1b[32m✓\x1b[0m Max turns set to \x1b[36m$clamped\x1b[0m (range 5..500).\n")
+            } else {
+                write_stdout("  \x1b[32m✓\x1b[0m Max turns set to \x1b[36m$clamped\x1b[0m (session only; settings not saved).\n")
+            }
+        } else {
+            write_stdout("  Invalid value '${rest.trim()}'. Usage: /ratelimit <N> (5..500)\n")
+        }
+        return true
+    }
+
+    if cmd == "/reasoning" {
+        if rest.is_empty() {
+            let state = if sess.cfg.show_reasoning { "ON" } else { "OFF" }
+            write_stdout("  Reasoning traces: \x1b[36m$state\x1b[0m (use /reasoning on|off|toggle)\n")
+            return true
+        }
+        if toggle_reasoning_value(sess.cfg.show_reasoning, rest) is .Some(v) {
+            sess.cfg.show_reasoning = v
+            let _ok = save_setting("show_reasoning", bool_setting_literal(v))
+            let state = if sess.cfg.show_reasoning { "ON" } else { "OFF" }
+            write_stdout("  \x1b[32m✓\x1b[0m Reasoning traces \x1b[36m$state\x1b[0m\n")
+        } else {
+            write_stdout("  Usage: /reasoning [on|off|toggle]\n")
+        }
+        return true
+    }
+
+    if cmd == "/thinking" {
+        if rest.is_empty() {
+            let current = load_settings_string("reasoning_effort", "high")
+            write_stdout("  Thinking effort: \x1b[36m$current\x1b[0m (choices: low, medium, high)\n")
+            return true
+        }
+        let level = to_ascii_lower(rest.trim())
+        if level != "low" && level != "medium" && level != "high" {
+            write_stdout("  Unknown thinking level '$level'. Choices: low, medium, high.\n")
+            return true
+        }
+        if save_setting("reasoning_effort", json_quote(level.clone())) {
+            write_stdout("  \x1b[32m✓\x1b[0m Thinking effort set to \x1b[36m$level\x1b[0m\n")
+        } else {
+            write_stdout("  Failed to save reasoning_effort (HOME not set).\n")
+        }
+        return true
+    }
+
+    if cmd == "/teach" || cmd == "/t" {
+        sess.cfg.teach_mode = !sess.cfg.teach_mode
+        let _ok = save_setting("teach_mode", bool_setting_literal(sess.cfg.teach_mode))
+        if sess.cfg.teach_mode {
+            write_stdout("  \x1b[32m✓\x1b[0m Teach mode ON — the agent will explain what it does and why as it works.\n")
+        } else {
+            write_stdout("  \x1b[32m✓\x1b[0m Teach mode OFF.\n")
+        }
+        return true
+    }
+
+    if cmd == "/modes" {
+        let safety_mode = if sess.cfg.safe_mode { "safe (confirm risky actions)" } else { "direct (no confirmations)" }
+        write_stdout("  Active modes:\n")
+        write_stdout("    teach: ${on_off_label(sess.cfg.teach_mode)}\n")
+        write_stdout("    safety: $safety_mode\n")
+        write_stdout("    auto_confirm: ${on_off_label(sess.cfg.auto_confirm)}\n")
+        write_stdout("    verbose: ${on_off_label(sess.cfg.verbose)}\n")
+        write_stdout("    reasoning traces: ${on_off_label(sess.cfg.show_reasoning)}\n")
+        write_stdout("    max_turns: ${sess.cfg.max_turns}\n")
+        write_stdout("    provider/model: ${sess.cfg.provider.as_str()} / ${sess.cfg.model}\n")
+        return true
+    }
+
+    if cmd == "/direct" {
+        sess.cfg.safe_mode = false
+        let _ok = save_setting("safe_mode", "false")
+        write_stdout("  \x1b[32m✓\x1b[0m Direct mode ON (safe mode confirmations off).\n")
+        return true
+    }
+
+    if cmd == "/safe" {
+        sess.cfg.safe_mode = true
+        let _ok = save_setting("safe_mode", "true")
+        write_stdout("  \x1b[32m✓\x1b[0m Safe mode ON (confirm risky actions).\n")
+        return true
+    }
+
+    if cmd == "/auto" {
+        if rest.is_empty() {
+            sess.cfg.auto_confirm = !sess.cfg.auto_confirm
+            let _ok = save_setting("auto_confirm", bool_setting_literal(sess.cfg.auto_confirm))
+            write_stdout("  \x1b[32m✓\x1b[0m Auto-confirm ${on_off_label(sess.cfg.auto_confirm)}.\n")
+            return true
+        }
+        if parse_bool_toggle(rest) is .Some(v) {
+            sess.cfg.auto_confirm = v
+            let _ok = save_setting("auto_confirm", bool_setting_literal(v))
+            write_stdout("  \x1b[32m✓\x1b[0m Auto-confirm ${on_off_label(sess.cfg.auto_confirm)}.\n")
+        } else {
+            write_stdout("  Usage: /auto [on|off]\n")
+        }
+        return true
+    }
+
+    if cmd == "/settings" || cmd == "/set" {
+        if rest.is_empty() {
+            if radsim_config_dir() is .Some(dir) {
+                let p = std.path.join(dir, "settings.json")
+                let txt = try { std.sys.Fs.read_text(p)? } catch {
+                    std.sys.IoError { .. } => "",
+                    std.Malformed { .. } => "",
+                }
+                if txt.trim().is_empty() {
+                    write_stdout("  Settings: (no settings.json)\n")
+                } else {
+                    write_stdout("  Settings (~/.radsim/settings.json):\n")
+                    write_stdout(txt)
+                    if !txt.ends_with("\n") {
+                        write_stdout("\n")
+                    }
+                }
+            } else {
+                write_stdout("  Settings: (no settings.json)\n")
+            }
+            write_stdout("  Active session:\n")
+            write_stdout("    provider: ${sess.cfg.provider.as_str()}\n")
+            write_stdout("    model: ${sess.cfg.model}\n")
+            write_stdout("    base_url: ${sess.cfg.base_url}\n")
+            write_stdout("    reasoning: ${on_off_label(sess.cfg.show_reasoning)}\n")
+            write_stdout("    teach: ${on_off_label(sess.cfg.teach_mode)}\n")
+            let safety_state = if sess.cfg.safe_mode { "safe" } else { "direct" }
+            write_stdout("    safety: $safety_state\n")
+            write_stdout("    auto_confirm: ${on_off_label(sess.cfg.auto_confirm)}\n")
+            write_stdout("    verbose: ${on_off_label(sess.cfg.verbose)}\n")
+            write_stdout("    max_turns: ${sess.cfg.max_turns}\n")
+            write_stdout("    cwd: ${sess.cwd}\n")
+            return true
+        }
+        let (key_raw, value_raw) = split_slash_token(rest)
+        let key = key_raw.trim().clone()
+        if !is_valid_settings_key(key) {
+            write_stdout("  Invalid settings key '$key'. Use letters, digits, '.', '_' or '-'.\n")
+            return true
+        }
+        let val_trim = value_raw.trim().clone()
+        if val_trim.is_empty() {
+            write_stdout("  Usage: /settings <key> <value>\n")
+            return true
+        }
+        if radsim_config_dir() is .None {
+            write_stdout("  Cannot save settings: HOME is not set.\n")
+            return true
+        }
+        let raw_value = ""
+        if key == "auto_confirm" || key == "safe_mode" || key == "show_reasoning" || key == "teach_mode" || key == "verbose" {
+            if parse_bool_toggle(val_trim) is .Some(bv) {
+                raw_value = bool_setting_literal(bv)
+                if key == "auto_confirm" {
+                    sess.cfg.auto_confirm = bv
+                } else if key == "safe_mode" {
+                    sess.cfg.safe_mode = bv
+                } else if key == "show_reasoning" {
+                    sess.cfg.show_reasoning = bv
+                } else if key == "teach_mode" {
+                    sess.cfg.teach_mode = bv
+                } else {
+                    sess.cfg.verbose = bv
+                }
+            } else {
+                write_stdout("  Invalid value for $key (use on/off or true/false).\n")
+                return true
+            }
+        } else if key == "max_turns" {
+            if parse_u64_digits(val_trim) is .Some(n) {
+                if n < 5u64 || n > 500u64 {
+                    write_stdout("  max_turns must be between 5 and 500.\n")
+                    return true
+                }
+                raw_value = "$n"
+                sess.cfg.max_turns = n
+            } else {
+                write_stdout("  Invalid value for max_turns (expected a whole number 5..500).\n")
+                return true
+            }
+        } else {
+            if val_trim == "true" || val_trim == "false" {
+                raw_value = val_trim.clone()
+            } else if parse_u64_digits(val_trim) is .Some(n) {
+                raw_value = "$n"
+            } else {
+                raw_value = json_quote(val_trim)
+            }
+        }
+        if save_setting(key.clone(), raw_value.clone()) {
+            write_stdout("  \x1b[32m✓\x1b[0m Saved setting $key = $raw_value\n")
+        } else {
+            write_stdout("  Failed to save setting $key.\n")
+        }
+        return true
+    }
+
+    if cmd == "/theme" || cmd == "/palette" {
+        let palettes = setup_palettes()
+        if rest.is_empty() {
+            let current = load_settings_string("theme_palette", "soft-neon")
+            write_stdout("  Theme palette: \x1b[36m$current\x1b[0m\n")
+            write_stdout("  Available palettes:\n")
+            for p in palettes {
+                write_stdout("    ${p.key} — ${p.label}\n")
+            }
+            return true
+        }
+        let key = to_ascii_lower(rest.trim())
+        let found_key = ""
+        for p in palettes {
+            if p.key == key {
+                found_key = p.key.clone()
+            }
+        }
+        if found_key.is_empty() {
+            write_stdout("  Unknown palette '$key'. Choices: omarchy, classic, soft-neon, tokyo-night, warm-terminal, mono-mint.\n")
+            return true
+        }
+        if save_setting("theme_palette", json_quote(found_key.clone())) {
+            write_stdout("  \x1b[32m✓\x1b[0m Theme palette set to \x1b[36m$found_key\x1b[0m\n")
+        } else {
+            write_stdout("  Failed to save theme_palette (HOME not set).\n")
+        }
+        return true
+    }
+
+    if cmd == "/font" || cmd == "/glyphs" {
+        let profiles = setup_font_profiles()
+        if rest.is_empty() {
+            let current = load_settings_string("theme_font_profile", "unicode")
+            write_stdout("  Font profile: \x1b[36m$current\x1b[0m\n")
+            write_stdout("  Available profiles:\n")
+            for p in profiles {
+                write_stdout("    ${p.key} — ${p.label}\n")
+            }
+            return true
+        }
+        let key = to_ascii_lower(rest.trim())
+        let found_key = ""
+        for p in profiles {
+            if p.key == key {
+                found_key = p.key.clone()
+            }
+        }
+        if found_key.is_empty() {
+            write_stdout("  Unknown font profile '$key'. Choices: nerd, unicode, ascii.\n")
+            return true
+        }
+        if save_setting("theme_font_profile", json_quote(found_key.clone())) {
+            write_stdout("  \x1b[32m✓\x1b[0m Font profile set to \x1b[36m$found_key\x1b[0m\n")
+        } else {
+            write_stdout("  Failed to save theme_font_profile (HOME not set).\n")
+        }
+        return true
+    }
+
+    if cmd == "/animations" || cmd == "/anim" {
+        let levels = setup_animation_levels()
+        if rest.is_empty() {
+            let current = load_settings_string("animation_level", "subtle")
+            write_stdout("  Animation level: \x1b[36m$current\x1b[0m (choices: full, subtle, off)\n")
+            return true
+        }
+        let level = to_ascii_lower(rest.trim())
+        let found = false
+        for lv in levels {
+            if lv == level {
+                found = true
+            }
+        }
+        if !found {
+            write_stdout("  Unknown animation level '$level'. Choices: full, subtle, off.\n")
+            return true
+        }
+        if save_setting("animation_level", json_quote(level.clone())) {
+            write_stdout("  \x1b[32m✓\x1b[0m Animation level set to \x1b[36m$level\x1b[0m\n")
+        } else {
+            write_stdout("  Failed to save animation_level (HOME not set).\n")
+        }
+        return true
+    }
+
+    if cmd == "/export" {
+        let home = std.sys.Env.var("HOME")
+        let target = if rest.is_empty() {
+            let sid = if sess.session_id.is_empty() { "export".clone() } else { sess.session_id.clone() }
+            if home is .Some(h) && !h.trim().is_empty() {
+                std.path.join(std.path.join(std.path.join(h.trim(), ".radsim"), "exports"), "radsim-${sid}.md")
+            } else {
+                std.path.join(std.path.join(".radsim", "exports"), "radsim-export.md")
+            }
+        } else {
+            expand_home(rest.trim(), home)
+        }
+        let parent_dir = try { std.path.parent(target)? } catch { NotFound { .. } => "" }
+        if !parent_dir.is_empty() && parent_dir != "." {
+            try { std.sys.Fs.make_dir_all(parent_dir)? } catch { std.sys.IoError { .. } => () }
+        }
+        let markdown = render_transcript_markdown(sess)
+        let write_ok = try {
+            std.sys.write_text(target.clone(), markdown)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if write_ok {
+            write_stdout("  \x1b[32m✓\x1b[0m Exported transcript to $target\n")
+        } else {
+            write_stdout("  Failed to write transcript to $target\n")
+        }
+        return true
+    }
+
+    if cmd == "/resume" {
+        let loaded_opt: Option<SessionData> = if rest.is_empty() || to_ascii_lower(rest.trim()) == "latest" {
+            load_latest_session_for_cwd(sess.cwd)
+        } else {
+            load_session_by_id_or_path(rest.trim())
+        }
+        if loaded_opt is .Some(loaded) {
+            let count = loaded.messages.len()
+            sess.messages = loaded.messages.clone()
+            sess.session_id = loaded.id.clone()
+            sess.turn_token_history.clear()
+            sess.last_turn_output_tokens = 0
+            sess.last_turn_ms = 0
+            sess.last_tokens_per_sec = 0.0
+            write_stdout("  \x1b[32m✓\x1b[0m Resumed session ${loaded.id} ($count messages).\n")
+        } else if rest.is_empty() || to_ascii_lower(rest.trim()) == "latest" {
+            write_stdout("  No saved session found for this directory.\n")
+        } else {
+            write_stdout("  Session not found: ${rest.trim()}\n")
+        }
+        return true
+    }
+
+    if cmd == "/show" {
+        let path = last_written_file_path(sess.messages)
+        if path.is_empty() {
+            write_stdout("  No file has been written in this session yet.\n")
+            return true
+        }
+        let home = std.sys.Env.var("HOME")
+        let target = expand_home(path, home)
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(target.clone())?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if text_opt is .None {
+            write_stdout("  Unable to read last written file: $target\n")
+            return true
+        }
+        let text = text_opt ?? ""
+        write_stdout("  Last written file: $target\n")
+        let lines = text.lines()
+        let shown = if lines.len() > 200 { 200u64 } else { lines.len() }
+        for i in 0..shown {
+            write_stdout("  ${i + 1}: ${lines[i]}\n")
+        }
+        if lines.len() > shown {
+            write_stdout("  ... (${lines.len() - shown} more lines)\n")
+        }
+        return true
+    }
+
+    if cmd == "/memory" || cmd == "/mem" {
+        let args_json = if rest.is_empty() {
+            "{\"action\":\"stats\"}"
+        } else {
+            "{\"action\":\"recall\",\"query\":${json_quote(rest)}}"
+        }
+        let res = run_memory_tool(args_json, sess.cwd)
+        write_stdout(res.output)
+        if !res.output.ends_with("\n") { write_stdout("\n") }
+        return true
+    }
+
+    if cmd == "/self" || cmd == "/selfmod" {
+        let res = run_blood_self(rest, sess.cwd)
+        write_stdout(res.output)
+        if !res.output.ends_with("\n") { write_stdout("\n") }
+        return true
+    }
+
+    if cmd == "/skills" {
+        let r = run_skills_command(rest)
+        write_stdout(r.output)
+        if !r.output.ends_with("\n") { write_stdout("\n") }
+        return true
+    }
+
+    if cmd == "/runpod" {
+        let r = run_runpod_command(rest)
+        write_stdout(r.output)
+        if !r.output.ends_with("\n") { write_stdout("\n") }
+        let switched = apply_config_switch(mut sess, r.switch_provider.clone(), r.switch_base_url.clone(), r.switch_model.clone(), r.switch_api_key.clone())
+        if switched {
+            write_stdout("  \x1b[38;2;72;224;252m↻\x1b[0m Now using ${sess.cfg.provider.as_str()} / ${sess.cfg.model} at ${sess.cfg.base_url}\n")
+        }
+        return true
+    }
+
+    if cmd == "/tools" {
         let names = core_tool_names()
         write_stdout("  Available tools (${names.len()}):\n")
         for n in names {
@@ -313,23 +1175,23 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         return true
     }
 
-    if trimmed == "/cost" || trimmed == "/usage" {
+    if cmd == "/cost" || cmd == "/usage" {
         write_stdout("  API calls: ${sess.api_calls}\n")
-        write_stdout("${render_usage_meter(sess.total_input_tokens, sess.total_output_tokens, sess.turn_token_history)}\n")
+        write_stdout("${render_usage_meter(sess.total_input_tokens, sess.total_output_tokens, sess.turn_token_history, sess.last_tokens_per_sec)}\n")
         return true
     }
 
-    if trimmed == "/tasks" {
+    if cmd == "/tasks" {
         write_stdout(render_task_panel(sess.tool_state.todos))
         return true
     }
 
-    if trimmed == "/banner" {
+    if cmd == "/banner" {
         play_boot_banner(true)
         return true
     }
 
-    if trimmed == "/setup" || trimmed == "/onboarding" {
+    if cmd == "/setup" || cmd == "/onboarding" {
         if run_onboarding() is .Some(res) {
             let prov = provider_from_str(res.provider) ?? .OpenRouter
             sess.cfg.provider = prov
@@ -351,7 +1213,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         return true
     }
 
-    if trimmed == "/save" {
+    if cmd == "/save" {
         let sd = SessionData {
             id: sess.session_id.clone(),
             provider: sess.cfg.provider.as_str(),
@@ -367,7 +1229,124 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         return true
     }
 
-    write_stdout("  Unknown command: $trimmed (type /help for commands)\n")
+    if cmd == "/cmd" {
+        let r = run_cmd_command(rest)
+        write_stdout(r.output)
+        if !r.output.ends_with("\n") {
+            write_stdout("\n")
+        }
+        return true
+    }
+
+    if cmd == "/good" || cmd == "/+" || cmd == "/improve" || cmd == "/-" {
+        let positive = cmd == "/good" || cmd == "/+"
+        let content = if positive {
+            "User marked the last response as good."
+        } else {
+            "User marked the last response for improvement."
+        }
+        let args_json = "{\"action\":\"observe\",\"content\":${json_quote(content)},\"source\":\"user_feedback\",\"agent\":\"radsim-blood\"}"
+        let res = run_memory_tool(args_json, sess.cwd)
+        if res.ok {
+            write_stdout("  \x1b[32m✓\x1b[0m Recorded feedback in memory.\n")
+        } else {
+            write_stdout("  Feedback noted, but the memory store is unavailable (${res.output}).\n")
+        }
+        return true
+    }
+
+    if cmd == "/stats" {
+        write_stdout("  API calls: ${sess.api_calls}\n")
+        write_stdout("${render_usage_meter(sess.total_input_tokens, sess.total_output_tokens, sess.turn_token_history, sess.last_tokens_per_sec)}\n")
+        let summary = render_skills_summary()
+        write_stdout(summary)
+        if !summary.ends_with("\n") {
+            write_stdout("\n")
+        }
+        return true
+    }
+
+    if cmd == "/reset" {
+        if rest.is_empty() {
+            write_stdout("  Usage: /reset skills\n")
+            return true
+        }
+        let category = to_ascii_lower(rest.trim())
+        if category == "skills" || category == "learning" {
+            let before = load_skills().len()
+            let empty: Vec<LearnedSkill> = []
+            if save_skills(empty) {
+                write_stdout("  \x1b[32m✓\x1b[0m Cleared $before learned skill(s).\n")
+            } else {
+                write_stdout("  Failed to clear learned skills.\n")
+            }
+        } else {
+            write_stdout("  Unknown reset category '${rest.trim()}'. Only /reset skills is supported (BBB memory is never cleared here).\n")
+        }
+        return true
+    }
+
+    if cmd == "/copy" || cmd == "/cp" {
+        let text = last_assistant_text(sess.messages)
+        if text.is_empty() {
+            write_stdout("  No assistant response to copy yet.\n")
+            return true
+        }
+        try { std.sys.Fs.make_dir_all("/tmp/opencode")? } catch { std.sys.IoError { .. } => () }
+        let clip_path = "/tmp/opencode/radsim-clip.txt"
+        let wrote = try {
+            std.sys.write_text(clip_path, text)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            write_stdout("  Failed to prepare clipboard file at $clip_path\n")
+            return true
+        }
+        let script = "if command -v wl-copy >/dev/null 2>&1; then wl-copy < /tmp/opencode/radsim-clip.txt; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard < /tmp/opencode/radsim-clip.txt; elif command -v pbcopy >/dev/null 2>&1; then pbcopy < /tmp/opencode/radsim-clip.txt; else echo NO_CLIPBOARD; fi"
+        let res = run_cmd_capture("/bin/sh", ["-c", script], sess.cwd, 15)
+        if res.output.contains("NO_CLIPBOARD") {
+            write_stdout("  Clipboard tool unavailable (wl-copy, xclip, or pbcopy not found); response saved to $clip_path.\n")
+        } else if res.output.trim() == "" {
+            write_stdout("  Copied last response to clipboard.\n")
+        } else {
+            write_stdout("  Copied last response to clipboard.\n")
+        }
+        return true
+    }
+
+    if cmd == "/undo" {
+        write_stdout("  Undo is not available yet: RadSim Blood has no file snapshot store.\n")
+        return true
+    }
+
+    if cmd == "/kill" || cmd == "/stop" || cmd == "/abort" {
+        write_stdout("  No active turn to stop (slash commands run between turns).\n")
+        return true
+    }
+
+    if cmd == "/evolve" {
+        let summary = render_skills_summary()
+        write_stdout(summary)
+        if !summary.ends_with("\n") {
+            write_stdout("\n")
+        }
+        let rp = runpod_status_text()
+        write_stdout(rp)
+        if !rp.ends_with("\n") {
+            write_stdout("\n")
+        }
+        return true
+    }
+
+    let stub_name = stub_command_human_name(cmd)
+    if !stub_name.is_empty() {
+        write_stdout("  $cmd: $stub_name is not ported to radsim-blood yet. Ask the agent to do this workflow directly, or use /cmd to make your own command.\n")
+        return true
+    }
+
+    write_stdout("  Unknown command: $cmd (try /help, or create one with /cmd create <name> <prompt>)\n")
     true
 }
 
@@ -393,6 +1372,23 @@ pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys
             continue(true)
         }
         if trimmed.starts_with("/") {
+            let (plan_cmd_raw, plan_rest) = split_slash_token(trimmed)
+            let plan_cmd = to_ascii_lower(plan_cmd_raw)
+            if plan_cmd == "/plan" || plan_cmd == "/p" {
+                let task = plan_rest.trim()
+                if task.is_empty() {
+                    write_stdout("  Usage: /plan <task>\n")
+                    continue(true)
+                }
+                let _ok_plan = run_agent_turn(mut sess, plan_prompt_for(task), false)
+                write_stdout("\n")
+                continue(true)
+            }
+            if expand_custom_input_at(commands_file_path(), trimmed) is .Some(custom_prompt) {
+                let _ok_custom = run_agent_turn(mut sess, custom_prompt, false)
+                write_stdout("\n")
+                continue(true)
+            }
             let keep = handle_slash_command(mut sess, trimmed)
             continue(keep)
         }

@@ -1,0 +1,708 @@
+namespace radsim_blood
+
+pub struct LearnedSkill {
+    pub id: str
+    pub trigger: str
+    pub steps: str
+    pub step_count: u64
+    pub successes: u64
+    pub failures: u64
+    pub avg_ms: u64
+    pub best_ms: u64
+    pub last_used_ms: u64
+}
+
+// ── Locations & persistence ───────────────────────────────────────────────
+
+pub fn learning_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("RADSIM_LEARNING_DIR") is .Some(d) {
+        let trimmed = d.trim()
+        if !trimmed.is_empty() {
+            return trimmed.clone()
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(std.path.join(home, ".radsim"), "learning")
+        }
+    }
+    ".radsim_learning"
+}
+
+pub fn learning_dir_at(base_dir: str) -> str {
+    base_dir.clone()
+}
+
+pub fn skills_store_path() -> str needs { std.sys.Env } {
+    std.path.join(learning_dir(), "skills.json")
+}
+
+// ── Trigger & step helpers ────────────────────────────────────────────────
+
+pub fn normalize_skill_trigger(raw: str) -> str {
+    let lower = to_ascii_lower(raw.trim())
+    let b = std.bytes.Bytes.with_capacity(96)
+    let pending_space = false
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        let keep = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if keep {
+            if b.len() >= 96 {
+                break
+            }
+            if pending_space && b.len() > 0 {
+                if b.len() + 1 >= 96 {
+                    break
+                }
+                b.push_byte(' ')
+            }
+            pending_space = false
+            b.push_byte(c)
+        } else {
+            if b.len() > 0 {
+                pending_space = true
+            }
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn parse_skill_step_count(steps: str) -> u64 {
+    let trimmed = steps.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("[") {
+        return 0
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let count: u64 = 0
+    loop (i: u64 = 0) {
+        let elem_opt = cur.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(_) = elem_opt else { break }
+        count += 1
+        continue(i + 1)
+    }
+    count
+}
+
+// ── JSON codec ────────────────────────────────────────────────────────────
+
+pub fn encode_skills_json(skills: [LearnedSkill]) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024 + skills.len() * 96)
+    b.push_str("{\"version\":1,\"skills\":[")
+    for i in 0..skills.len() {
+        if i > 0 { b.push_str(",") }
+        let s = skills[i]
+        b.push_str("{\"id\":")
+        std.json.push_str(mut b, s.id)
+        b.push_str(",\"trigger\":")
+        std.json.push_str(mut b, s.trigger)
+        b.push_str(",\"steps\":")
+        std.json.push_str(mut b, s.steps)
+        b.push_str(",\"step_count\":${s.step_count}")
+        b.push_str(",\"successes\":${s.successes}")
+        b.push_str(",\"failures\":${s.failures}")
+        b.push_str(",\"avg_ms\":${s.avg_ms}")
+        b.push_str(",\"best_ms\":${s.best_ms}")
+        b.push_str(",\"last_used_ms\":${s.last_used_ms}")
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn decode_skill_elem(item: std.json.Cursor) -> LearnedSkill {
+    let id = item.str_or("id", "") catch { std.json.Bad { .. } => "" }
+    let trigger = item.str_or("trigger", "") catch { std.json.Bad { .. } => "" }
+    let steps = item.str_or("steps", "") catch { std.json.Bad { .. } => "" }
+    let step_count = item.u64_or("step_count", 0) catch { std.json.Bad { .. } => 0 }
+    let successes = item.u64_or("successes", 0) catch { std.json.Bad { .. } => 0 }
+    let failures = item.u64_or("failures", 0) catch { std.json.Bad { .. } => 0 }
+    let avg_ms = item.u64_or("avg_ms", 0) catch { std.json.Bad { .. } => 0 }
+    let best_ms = item.u64_or("best_ms", 0) catch { std.json.Bad { .. } => 0 }
+    let last_used_ms = item.u64_or("last_used_ms", 0) catch { std.json.Bad { .. } => 0 }
+    LearnedSkill {
+        id: id,
+        trigger: trigger,
+        steps: steps,
+        step_count: step_count,
+        successes: successes,
+        failures: failures,
+        avg_ms: avg_ms,
+        best_ms: best_ms,
+        last_used_ms: last_used_ms,
+    }
+}
+
+pub fn decode_skills_json(raw: str) -> Vec<LearnedSkill> {
+    let out: Vec<LearnedSkill> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    if trimmed.starts_with("[") {
+        loop (i: u64 = 0) {
+            let elem_opt = cur.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(item) = elem_opt else { break }
+            out.push(decode_skill_elem(item))
+            continue(i + 1)
+        }
+        return out
+    }
+    let arr_opt = cur.opt_field("skills") catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr) {
+        loop (i: u64 = 0) {
+            let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(item) = elem_opt else { break }
+            out.push(decode_skill_elem(item))
+            continue(i + 1)
+        }
+    }
+    out
+}
+
+priv fn read_text_tolerant(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn load_skills_at(dir: str) -> Vec<LearnedSkill> needs { std.sys.Fs } {
+    let store_dir = learning_dir_at(dir)
+    let path = std.path.join(store_dir, "skills.json")
+    let text = read_text_tolerant(path)
+    decode_skills_json(text)
+}
+
+pub fn save_skills_at(dir: str, skills: [LearnedSkill]) -> bool needs { std.sys.Fs } {
+    let store_dir = learning_dir_at(dir)
+    try { std.sys.Fs.make_dir_all(store_dir)? } catch { std.sys.IoError { .. } => return false }
+    let path = std.path.join(store_dir, "skills.json")
+    let encoded = encode_skills_json(skills)
+    try { std.sys.write_text(path, encoded)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn load_skills() -> Vec<LearnedSkill> needs { std.sys.Env, std.sys.Fs } {
+    load_skills_at(learning_dir())
+}
+
+pub fn save_skills(skills: [LearnedSkill]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    save_skills_at(learning_dir(), skills)
+}
+
+// ── Matching & ranking ────────────────────────────────────────────────────
+
+priv fn is_stop_word(w: str) -> bool {
+    w == "the" || w == "a" || w == "an" || w == "to" || w == "of"
+        || w == "in" || w == "on" || w == "for" || w == "and" || w == "or"
+        || w == "is" || w == "it" || w == "how" || w == "do" || w == "can"
+        || w == "i" || w == "my" || w == "with" || w == "me" || w == "please"
+        || w == "this" || w == "that" || w == "at" || w == "by" || w == "from"
+        || w == "into"
+}
+
+priv fn tokenize_normalized(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        let at_end = i == s.len()
+        let is_sp = !at_end && s.byte(i) == ' '
+        if at_end || is_sp {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn token_in(tokens: [str], tok: str) -> bool {
+    for w in tokens {
+        if w == tok {
+            return true
+        }
+    }
+    false
+}
+
+pub fn skill_match_score(trigger: str, query: str, successes: u64) -> u64 {
+    let t = normalize_skill_trigger(trigger)
+    let q = normalize_skill_trigger(query)
+    if t.is_empty() || q.is_empty() {
+        return 0
+    }
+    if t == q {
+        let cap = if successes < 100 { successes } else { 100 }
+        return 1000 + cap
+    }
+    let tt = tokenize_normalized(t)
+    let qt = tokenize_normalized(q)
+    let seen: Vec<str> = []
+    let shared: u64 = 0
+    for tok in tt {
+        if is_stop_word(tok) {
+            continue
+        }
+        if token_in(seen, tok) {
+            continue
+        }
+        seen.push(tok.clone())
+        if token_in(qt, tok) {
+            shared += 1
+        }
+    }
+    if shared > 0 {
+        let cap = if successes < 50 { successes } else { 50 }
+        return shared * 100 + cap
+    }
+    let bonus_cap = if successes < 20 { successes } else { 20 }
+    if t.len() >= 4 && q.contains(t) {
+        return 50 + bonus_cap
+    }
+    if q.len() >= 4 && t.contains(q) {
+        return 50 + bonus_cap
+    }
+    0
+}
+
+pub fn find_skill_index(skills: [LearnedSkill], id_or_trigger: str) -> Option<u64> {
+    let raw = id_or_trigger.trim()
+    if raw.is_empty() {
+        return .None
+    }
+    let norm = normalize_skill_trigger(raw)
+    for i in 0..skills.len() {
+        let s = skills[i]
+        if s.id == raw || s.id == norm || normalize_skill_trigger(s.id) == norm
+            || normalize_skill_trigger(s.trigger) == norm
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn rank_skills(skills: [LearnedSkill], query: str) -> Vec<LearnedSkill> {
+    let ranked: Vec<LearnedSkill> = []
+    for s in skills {
+        let score = skill_match_score(s.trigger, query, s.successes)
+        if score > 0 {
+            ranked.push(s.clone())
+        }
+    }
+    ranked.sort_by { a, b =>
+        let sa = skill_match_score(a.trigger, query, a.successes)
+        let sb = skill_match_score(b.trigger, query, b.successes)
+        if sa != sb {
+            sb.cmp(sa)
+        } else if a.successes != b.successes {
+            b.successes.cmp(a.successes)
+        } else {
+            a.trigger.cmp(b.trigger)
+        }
+    }
+    ranked
+}
+
+// ── Recording outcomes ────────────────────────────────────────────────────
+
+pub fn record_skill_success_at(
+    dir: str,
+    trigger: str,
+    steps_json: str,
+    elapsed_ms: u64,
+    now_ms: u64,
+) -> LearnedSkill needs { std.sys.Fs } {
+    let norm = normalize_skill_trigger(trigger)
+    if norm.is_empty() {
+        return LearnedSkill {
+            id: "",
+            trigger: "",
+            steps: "",
+            step_count: 0,
+            successes: 0,
+            failures: 0,
+            avg_ms: 0,
+            best_ms: 0,
+            last_used_ms: 0,
+        }
+    }
+    let skills = load_skills_at(dir)
+    let idx_opt = find_skill_index(skills, norm)
+    let has_steps = !steps_json.trim().is_empty()
+    let updated: LearnedSkill = if idx_opt is .Some(idx) {
+        let old = skills[idx].clone()
+        let new_succ = old.successes + 1
+        let new_avg = ((old.avg_ms * (new_succ - 1)) + elapsed_ms) / new_succ
+        let new_best = if old.best_ms == 0 || elapsed_ms < old.best_ms {
+            elapsed_ms
+        } else {
+            old.best_ms
+        }
+        let new_steps = if has_steps { steps_json.clone() } else { old.steps.clone() }
+        let new_count = if has_steps { parse_skill_step_count(steps_json) } else { old.step_count }
+        let u = LearnedSkill {
+            id: old.id.clone(),
+            trigger: old.trigger.clone(),
+            steps: new_steps,
+            step_count: new_count,
+            successes: new_succ,
+            failures: old.failures,
+            avg_ms: new_avg,
+            best_ms: new_best,
+            last_used_ms: now_ms,
+        }
+        skills[idx] = u.clone()
+        u
+    } else {
+        let count = parse_skill_step_count(steps_json)
+        let u = LearnedSkill {
+            id: norm.clone(),
+            trigger: norm.clone(),
+            steps: steps_json.clone(),
+            step_count: count,
+            successes: 1,
+            failures: 0,
+            avg_ms: elapsed_ms,
+            best_ms: elapsed_ms,
+            last_used_ms: now_ms,
+        }
+        skills.push(u.clone())
+        u
+    }
+    let _saved = save_skills_at(dir, skills)
+    updated
+}
+
+pub fn record_skill_success(trigger: str, steps_json: str, elapsed_ms: u64) -> LearnedSkill needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    record_skill_success_at(learning_dir(), trigger, steps_json, elapsed_ms, now_ms)
+}
+
+pub fn record_skill_failure_at(dir: str, id_or_trigger: str) -> bool needs { std.sys.Fs } {
+    let skills = load_skills_at(dir)
+    let idx_opt = find_skill_index(skills, id_or_trigger)
+    if idx_opt is .Some(idx) {
+        let old = skills[idx].clone()
+        skills[idx] = LearnedSkill {
+            id: old.id.clone(),
+            trigger: old.trigger.clone(),
+            steps: old.steps.clone(),
+            step_count: old.step_count,
+            successes: old.successes,
+            failures: old.failures + 1,
+            avg_ms: old.avg_ms,
+            best_ms: old.best_ms,
+            last_used_ms: old.last_used_ms,
+        }
+        let _saved = save_skills_at(dir, skills)
+        return true
+    }
+    false
+}
+
+pub fn record_skill_failure(id_or_trigger: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    record_skill_failure_at(learning_dir(), id_or_trigger)
+}
+
+// ── Rendering ─────────────────────────────────────────────────────────────
+
+pub fn render_skill_context_at(dir: str, query: str, max_items: u64) -> str needs { std.sys.Fs } {
+    let limit = if max_items == 0 { 3 } else { max_items }
+    let all = load_skills_at(dir)
+    let ranked = rank_skills(all, query)
+    let picked: Vec<LearnedSkill> = []
+    for s in ranked {
+        if picked.len() >= limit {
+            break
+        }
+        let score = skill_match_score(s.trigger, query, s.successes)
+        if score >= 100 {
+            picked.push(s.clone())
+        }
+    }
+    if picked.is_empty() {
+        return ""
+    }
+    let out = "## Learned procedures (reuse for speed)\n"
+    out.push("These procedures worked before for similar requests. Prefer them directly, adapting only if they fail:\n")
+    for s in picked {
+        out.push("- Trigger: \"${s.trigger}\" (successes: ${s.successes}, avg: ${s.avg_ms}ms, best: ${s.best_ms}ms)\n")
+        let step_text = if s.steps.len() > 500 {
+            let cut = s.steps.floor_char_boundary(500)
+            "${s.steps[0..cut]}..."
+        } else {
+            s.steps.clone()
+        }
+        out.push("  Steps: $step_text\n")
+    }
+    out
+}
+
+pub fn render_skill_context(query: str, max_items: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+    render_skill_context_at(learning_dir(), query, max_items)
+}
+
+pub fn render_skills_summary_at(dir: str) -> str needs { std.sys.Fs } {
+    let skills = load_skills_at(dir)
+    if skills.is_empty() {
+        return "No learned skills yet. The `skill` tool records successful procedures automatically, or use action=learn."
+    }
+    let total: u64 = 0
+    for s in skills {
+        total += s.successes
+    }
+    let out = "Learned skills (${skills.len()}, total successes $total):"
+    for s in skills {
+        out.push("\n- ${s.id} | successes: ${s.successes} | avg: ${s.avg_ms}ms | best: ${s.best_ms}ms | steps: ${s.step_count}")
+    }
+    out
+}
+
+pub fn render_skills_summary() -> str needs { std.sys.Env, std.sys.Fs } {
+    render_skills_summary_at(learning_dir())
+}
+
+// ── Auto-learning from turns ──────────────────────────────────────────────
+
+pub fn extract_turn_steps(messages: [ChatMessage]) -> str {
+    let last_user_idx: u64 = 0
+    let found_user = false
+    for i in 0..messages.len() {
+        if messages[i].role == "user" {
+            last_user_idx = i
+            found_user = true
+        }
+    }
+    if !found_user {
+        return ""
+    }
+    let start = last_user_idx + 1
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("[")
+    let count: u64 = 0
+    for i in start..messages.len() {
+        let m = messages[i]
+        if m.role != "assistant" {
+            continue
+        }
+        for j in 0..m.tool_calls.len() {
+            let tc = m.tool_calls[j]
+            if count > 0 { b.push_str(",") }
+            b.push_str("{\"tool\":")
+            std.json.push_str(mut b, tc.name)
+            b.push_str(",\"arguments\":")
+            let a = tc.arguments.trim()
+            if !a.is_empty() && a.starts_with("{") && a.ends_with("}") {
+                b.push_str(a)
+            } else {
+                b.push_str("{}")
+            }
+            b.push_str("}")
+            count += 1
+        }
+    }
+    if count == 0 {
+        return ""
+    }
+    b.push_str("]")
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn learn_from_turn_at(
+    dir: str,
+    user_input: str,
+    messages: [ChatMessage],
+    elapsed_ms: u64,
+    now_ms: u64,
+) -> str needs { std.sys.Fs } {
+    let trigger = normalize_skill_trigger(user_input)
+    if trigger.is_empty() {
+        return ""
+    }
+    let steps = extract_turn_steps(messages)
+    if steps.is_empty() || steps == "[]" {
+        return ""
+    }
+    let _skill = record_skill_success_at(dir, trigger, steps, elapsed_ms, now_ms)
+    trigger
+}
+
+pub fn learn_from_turn(user_input: str, messages: [ChatMessage], elapsed_ms: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    learn_from_turn_at(learning_dir(), user_input, messages, elapsed_ms, now_ms)
+}
+
+// ── Tool & slash-command surface ──────────────────────────────────────────
+
+priv fn render_skill_recall(ranked: [LearnedSkill], apply_top: bool) -> str {
+    let out = ""
+    let limit = if apply_top { 1 } else { 3 }
+    let shown: u64 = 0
+    for i in 0..ranked.len() {
+        if shown >= limit {
+            break
+        }
+        let s = ranked[i]
+        if apply_top {
+            out.push("Apply this learned procedure:\n")
+            out.push("${s.trigger}\n")
+            out.push("${s.steps}\n")
+            out.push("Stats: id: ${s.id} | successes: ${s.successes} | failures: ${s.failures} | avg: ${s.avg_ms}ms | best: ${s.best_ms}ms | steps: ${s.step_count}\n")
+        } else {
+            if shown > 0 {
+                out.push("\n")
+            }
+            out.push("- ${s.trigger} (id: ${s.id}) | successes: ${s.successes} | failures: ${s.failures} | avg: ${s.avg_ms}ms | best: ${s.best_ms}ms | steps: ${s.step_count}\n")
+            out.push("  Steps: ${s.steps}\n")
+        }
+        shown += 1
+    }
+    out
+}
+
+pub fn run_skill_tool(args_json: str, cwd: str) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let cur = std.json.Cursor.new(args_json)
+    let action_raw = cur.str_or("action", "list") catch { std.json.Bad { .. } => "list" }
+    let action = to_ascii_lower(action_raw.trim())
+
+    if action == "learn" {
+        let trig1 = cur.str_or("trigger", "") catch { std.json.Bad { .. } => "" }
+        let trig2 = cur.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        let trigger_in = if !trig1.trim().is_empty() { trig1.clone() } else { trig2.clone() }
+        let norm = normalize_skill_trigger(trigger_in)
+        if norm.is_empty() {
+            return ToolResult { ok: false, output: "skill/learn: missing required parameter 'trigger'" }
+        }
+        let steps = cur.str_or("steps", "") catch { std.json.Bad { .. } => "" }
+        if steps.trim().is_empty() {
+            return ToolResult { ok: false, output: "skill/learn: missing required parameter 'steps'" }
+        }
+        let elapsed_ms = cur.u64_or("elapsed_ms", 0) catch { std.json.Bad { .. } => 0 }
+        let learned = record_skill_success(norm, steps, elapsed_ms)
+        return ToolResult {
+            ok: true,
+            output: "Learned skill '${learned.trigger}' (${learned.step_count} steps, avg ${learned.avg_ms}ms). Future similar tasks will recall it automatically.",
+        }
+    }
+
+    if action == "recall" || action == "find" || action == "apply" {
+        let q1 = cur.str_or("query", "") catch { std.json.Bad { .. } => "" }
+        let q2 = cur.str_or("trigger", "") catch { std.json.Bad { .. } => "" }
+        let query = if !q1.trim().is_empty() { q1.trim().clone() } else { q2.trim().clone() }
+        if query.is_empty() {
+            return ToolResult { ok: false, output: "skill/$action: missing required parameter 'query'" }
+        }
+        let all = load_skills()
+        let ranked = rank_skills(all, query)
+        if ranked.is_empty() {
+            return ToolResult { ok: true, output: "No learned skill matched '$query'." }
+        }
+        let out = render_skill_recall(ranked, action == "apply")
+        return ToolResult { ok: true, output: out }
+    }
+
+    if action == "list" {
+        return ToolResult { ok: true, output: render_skills_summary() }
+    }
+
+    if action == "forget" {
+        let f_id = cur.str_or("id", "") catch { std.json.Bad { .. } => "" }
+        let f_trig = cur.str_or("trigger", "") catch { std.json.Bad { .. } => "" }
+        let f_query = cur.str_or("query", "") catch { std.json.Bad { .. } => "" }
+        let key = if !f_id.trim().is_empty() {
+            f_id.trim().clone()
+        } else if !f_trig.trim().is_empty() {
+            f_trig.trim().clone()
+        } else if !f_query.trim().is_empty() {
+            f_query.trim().clone()
+        } else {
+            ""
+        }
+        if key.is_empty() {
+            return ToolResult { ok: false, output: "skill/forget: missing required parameter 'id' or 'trigger'" }
+        }
+        let skills = load_skills()
+        let idx_opt = find_skill_index(skills, key)
+        if idx_opt is .Some(idx) {
+            let kept: Vec<LearnedSkill> = []
+            for i in 0..skills.len() {
+                if i != idx {
+                    kept.push(skills[i].clone())
+                }
+            }
+            let saved = save_skills(kept)
+            if !saved {
+                return ToolResult { ok: false, output: "skill/forget: failed to save skills store" }
+            }
+            return ToolResult { ok: true, output: "Forgot learned skill '$key'." }
+        }
+        return ToolResult { ok: false, output: "No learned skill matching '$key'." }
+    }
+
+    if action == "stats" {
+        let skills = load_skills()
+        let count = skills.len()
+        let total_successes: u64 = 0
+        let total_failures: u64 = 0
+        let fastest_avg: u64 = 0
+        let has_avg = false
+        let fastest_best: u64 = 0
+        let has_best = false
+        for s in skills {
+            total_successes += s.successes
+            total_failures += s.failures
+            if !has_avg || s.avg_ms < fastest_avg {
+                fastest_avg = s.avg_ms
+                has_avg = true
+            }
+            if s.best_ms > 0 && (!has_best || s.best_ms < fastest_best) {
+                fastest_best = s.best_ms
+                has_best = true
+            }
+        }
+        let out = "Learned skills stats:\n"
+        out.push("  count: $count\n")
+        out.push("  total successes: $total_successes\n")
+        out.push("  total failures: $total_failures\n")
+        if has_avg {
+            out.push("  fastest avg: ${fastest_avg}ms\n")
+        }
+        if has_best {
+            out.push("  fastest best: ${fastest_best}ms\n")
+        }
+        out.push("\n")
+        out.push(render_skills_summary())
+        return ToolResult { ok: true, output: out }
+    }
+
+    ToolResult { ok: false, output: "skill: unknown action '$action' (use learn, recall, find, apply, list, forget, or stats)" }
+}
+
+pub fn run_skills_command(rest: str) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let trimmed = rest.trim()
+    if trimmed.is_empty() {
+        return run_skill_tool("{\"action\":\"list\"}", ".")
+    }
+    let low = to_ascii_lower(trimmed)
+    if low == "list" {
+        return run_skill_tool("{\"action\":\"list\"}", ".")
+    }
+    if low == "stats" {
+        return run_skill_tool("{\"action\":\"stats\"}", ".")
+    }
+    if low == "forget" {
+        return run_skill_tool("{\"action\":\"forget\",\"id\":\"\"}", ".")
+    }
+    if low.starts_with("forget ") || low.starts_with("forget\t") {
+        let arg = trimmed[7..].trim()
+        let json = "{\"action\":\"forget\",\"id\":${json_quote(arg)}}"
+        return run_skill_tool(json, ".")
+    }
+    let json = "{\"action\":\"recall\",\"query\":${json_quote(trimmed)}}"
+    run_skill_tool(json, ".")
+}

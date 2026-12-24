@@ -665,6 +665,7 @@ priv fn trim_trailing_slash(u: str) -> str {
 }
 
 priv struct StreamDisplay {
+    pub show_reasoning: bool = true
     pub reasoning_started: bool = false
     pub text_started: bool = false
     pub spinner_cleared: bool = false
@@ -682,8 +683,17 @@ priv fn stream_clear_spinner(mut d: StreamDisplay) needs { std.sys.Stdio } {
     }
 }
 
+pub fn reasoning_delta_text(show_reasoning: bool, text: str) -> str {
+    if show_reasoning && !text.is_empty() {
+        text.clone()
+    } else {
+        ""
+    }
+}
+
 priv fn display_reasoning_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdio } {
-    if text.is_empty() { return }
+    let gated = reasoning_delta_text(d.show_reasoning, text)
+    if gated.is_empty() { return }
     stream_clear_spinner(mut d)
     if !d.reasoning_started {
         if d.text_started {
@@ -693,7 +703,7 @@ priv fn display_reasoning_chunk(text: str, mut d: StreamDisplay) needs { std.sys
         stream_write("  \x1b[2m")
         d.reasoning_started = true
     }
-    stream_write(text)
+    stream_write(gated)
     d.any_output = true
 }
 
@@ -842,7 +852,7 @@ pub fn send_chat_request(
     }
 
     if cfg.stream && display {
-        let disp = StreamDisplay {}
+        let disp = StreamDisplay { show_reasoning: cfg.show_reasoning }
         let stream_res: Result<StreamResult, http.ClientError> =
             provide { http.Client.Retry(retry_cfg) } {
                 try {
