@@ -1802,6 +1802,27 @@ test "custom radsim font renders badges, headers, and compact wordmark" {
     assert !blk.contains("\x1b[")
 
     assert agent_text_style_seq() == "\x1b[38;2;255;107;122m"
+    assert font_family_name() == "Sanguine"
+    assert parse_agent_font_style("1") is .Some(a) && a == 0
+    assert parse_agent_font_style("bold") is .Some(b) && b == 1
+    assert parse_agent_font_style("italic") is .Some(c) && c == 2
+    assert parse_agent_font_style("4") is .Some(d) && d == 3
+    assert parse_agent_font_style("shadow") is .None
+    assert parse_agent_font_style("5") is .None
+    assert parse_agent_font_style("off") is .None
+    assert agent_font_style_key(2) == "italic"
+    assert agent_font_style_label(1) == "Sanguine Bold"
+    assert agent_font_style_names().len() == 4
+    // PUA agent-text aliases: each style maps into its own 95-glyph block.
+    let pua0 = to_sanguine_pua("A\n", 0)
+    assert pua0.len() == 4 && pua0.ends_with("\n")
+    let pua1 = to_sanguine_pua("A", 1)
+    let pua3 = to_sanguine_pua("A", 3)
+    assert pua1.len() == 3 && pua3.len() == 3
+    assert pua1 != to_sanguine_pua("A", 0) && pua3 != pua1
+    // Style 5/shadow is never offered; out-of-range clamps to Classic.
+    assert to_sanguine_pua("A", 4) == to_sanguine_pua("A", 0)
+    assert to_sanguine_pua("é", 0) == "é"
 }
 
 // ── Terminal chrome / OSC sequence tests ────────────────────────────────────

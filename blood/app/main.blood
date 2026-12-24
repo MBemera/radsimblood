@@ -115,6 +115,9 @@ pub fn main() -> u8 {
         }
 
         let cfg = resolve_config(cli)
+        if !cli.print_mode && cfg.agent_font_enabled && std.sys.Stdio.is_tty(1) {
+            cfg.agent_font_ready = sanguine_terminal_ready()
+        }
 
         // Resolve working directory
         let cwd = std.sys.Env.var("PWD") ?? "."
