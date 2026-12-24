@@ -18,3 +18,10 @@ ba --session bleed session.shutdown
 About 12 s a frame on an 8-thread laptop CPU. The screen is fully covered at
 frame 43, where the player swaps in the banner; if the timing in `field.mjs`
 changes, update `BLEED_COVER_FRAME`.
+
+`sound.mjs` synthesises the matching sound (no samples):
+
+```sh
+node sound.mjs $W/bleed.wav
+ffmpeg -y -i $W/bleed.wav -c:a libvorbis -q:a 5 ../../blood/assets/bleed/bleed.ogg
+```

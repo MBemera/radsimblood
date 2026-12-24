@@ -1056,7 +1056,7 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
             return true
         }
         let raw_value = ""
-        if key == "auto_confirm" || key == "safe_mode" || key == "show_reasoning" || key == "teach_mode" || key == "verbose" {
+        if key == "auto_confirm" || key == "safe_mode" || key == "show_reasoning" || key == "teach_mode" || key == "verbose" || key == "boot_sound" {
             if parse_bool_toggle(val_trim) is .Some(bv) {
                 raw_value = bool_setting_literal(bv)
                 if key == "auto_confirm" {
@@ -1067,6 +1067,8 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
                     sess.cfg.show_reasoning = bv
                 } else if key == "teach_mode" {
                     sess.cfg.teach_mode = bv
+                } else if key == "boot_sound" {
+                    raw_value = json_quote(if bv { "on" } else { "off" })
                 } else {
                     sess.cfg.verbose = bv
                 }
