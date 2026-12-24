@@ -37,6 +37,8 @@ pub fn core_tool_names() -> Vec<str> {
         "todo_read",
         "todo_write",
         "submit_completion",
+        "memory",
+        "blood_self",
     ]
 }
 
@@ -177,6 +179,20 @@ pub fn build_tools_json(for_anthropic: bool) -> str {
             "Submit the final result of a completed task.",
             "{\"summary\":{\"type\":\"string\"},\"artifacts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}",
             "[\"summary\"]",
+            for_anthropic,
+        ),
+        build_tool_schema_entry(
+            "memory",
+            "Persistent local agent memory via Blood Brain Barrier. Actions: remember (semantic fact with contradiction/superseding), observe (episodic/working note), recall (hybrid BM25/fuzzy/graph search), history, forget, consolidate, stats. Never store API keys or secrets.",
+            "{\"action\":{\"type\":\"string\",\"enum\":[\"remember\",\"observe\",\"recall\",\"history\",\"forget\",\"consolidate\",\"stats\"]},\"content\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"predicate\":{\"type\":\"string\"},\"object\":{\"type\":\"string\"},\"entity_type\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"ttl_ms\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"token_budget\":{\"type\":\"integer\"},\"as_of\":{\"type\":\"integer\"},\"include_superseded\":{\"type\":\"boolean\"},\"user\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"}}",
+            "[\"action\"]",
+            for_anthropic,
+        ),
+        build_tool_schema_entry(
+            "blood_self",
+            "Self-hosting operations for RadSim Blood, which is written in Blood 0.0.19: status reports source/binary/toolchain paths, check runs blood check, test runs the Blood test suite, and build rebuilds the native RadSim Blood and bbb binaries.",
+            "{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"check\",\"test\",\"build\"]}}",
+            "[\"action\"]",
             for_anthropic,
         ),
     ]
@@ -427,7 +443,7 @@ pub fn format_colored_diff(path: str, old_text: str, new_text: str) -> str {
     out
 }
 
-priv fn run_cmd_capture(program: str, args: Vec<str>, cwd: str, timeout_s: u64) -> ToolResult needs { std.sys.Process } {
+pub fn run_cmd_capture(program: str, args: Vec<str>, cwd: str, timeout_s: u64) -> ToolResult needs { std.sys.Process } {
     let cmd = std.sys.Command {
         program: program.clone(),
         args: args.clone(),
@@ -936,6 +952,17 @@ pub fn execute_tool(
         }
         state.completed_summary = .Some(summary.clone())
         return ToolResult { ok: true, output: "Completion recorded: $summary" }
+    }
+
+    if name == "memory" {
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        return run_memory_tool(args_json, cwd)
+    }
+
+    if name == "blood_self" {
+        let action = cur.str_or("action", "status") catch { std.json.Bad { .. } => "status" }
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        return run_blood_self(action, cwd)
     }
 
     ToolResult { ok: false, output: "Unknown tool: $name" }

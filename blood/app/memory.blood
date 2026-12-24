@@ -1,0 +1,181 @@
+namespace radsim_blood
+
+/// Resolved Blood Brain Barrier (bbb) data directory shared across RadSim sessions.
+pub fn bbb_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BBB_DATA") is .Some(d) {
+        if !d.trim().is_empty() {
+            return d.trim().clone()
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(std.path.join(home, ".radsim"), "blood-brain-barrier")
+}
+
+priv fn memory_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Locate the sibling `bbb` binary built from the vendored blood-brain-barrier repo.
+pub fn find_bbb_binary() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("RADSIM_BBB_BIN") is .Some(p) {
+        if !p.trim().is_empty() {
+            return p.trim().clone()
+        }
+    }
+    let exe = try { std.sys.Fs.resolve("/proc/self/exe")? } catch {
+        std.sys.IoError { .. } => "",
+    }
+    if !exe.is_empty() {
+        let sibling = try {
+            let dir = std.path.parent(exe)?
+            std.path.join(dir, "bbb")
+        } catch { NotFound { .. } => "" }
+        if !sibling.is_empty() && memory_path_exists(sibling) {
+            return sibling
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let local = std.path.join(std.path.join(home, ".local"), "bin/bbb")
+            if memory_path_exists(local) {
+                return local
+            }
+        }
+    }
+    "bbb"
+}
+
+pub struct MemoryCliArgs {
+    pub args: Vec<str> = []
+    pub error: str = ""
+}
+
+priv fn push_flag(mut args: Vec<str>, flag: str, value: str) {
+    if !value.is_empty() {
+        args.push(flag.clone())
+        args.push(value.clone())
+    }
+}
+
+priv fn push_scope_flags(
+    mut args: Vec<str>,
+    agent: str,
+    user: str,
+    project: str,
+    session: str,
+) {
+    push_flag(mut args, "--agent", agent)
+    push_flag(mut args, "--user", user)
+    push_flag(mut args, "--project", project)
+    push_flag(mut args, "--session", session)
+}
+
+/// Translate the model-facing memory tool arguments into a `bbb` CLI argv.
+pub fn build_memory_cli_args(args_json: str, data_dir: str) -> MemoryCliArgs {
+    let cur = std.json.Cursor.new(args_json)
+    let action = cur.str_or("action", "") catch { std.json.Bad { .. } => "" }
+    let content = cur.str_or("content", "") catch { std.json.Bad { .. } => "" }
+    let query = cur.str_or("query", "") catch { std.json.Bad { .. } => "" }
+    let subject = cur.str_or("subject", "") catch { std.json.Bad { .. } => "" }
+    let predicate = cur.str_or("predicate", "") catch { std.json.Bad { .. } => "" }
+    let object = cur.str_or("object", "") catch { std.json.Bad { .. } => "" }
+    let entity_type = cur.str_or("entity_type", "") catch { std.json.Bad { .. } => "" }
+    let tier = cur.str_or("tier", "") catch { std.json.Bad { .. } => "" }
+    let id = cur.str_or("id", "") catch { std.json.Bad { .. } => "" }
+    let source = cur.str_or("source", "") catch { std.json.Bad { .. } => "" }
+    let agent = cur.str_or("agent", "") catch { std.json.Bad { .. } => "" }
+    let user = cur.str_or("user", "") catch { std.json.Bad { .. } => "" }
+    let project = cur.str_or("project", "") catch { std.json.Bad { .. } => "" }
+    let session = cur.str_or("session", "") catch { std.json.Bad { .. } => "" }
+    let limit = cur.u64_or("limit", 5) catch { std.json.Bad { .. } => 5 }
+    let token_budget = cur.u64_or("token_budget", 2000) catch { std.json.Bad { .. } => 2000 }
+    let as_of = cur.u64_or("as_of", 0) catch { std.json.Bad { .. } => 0 }
+    let ttl_ms = cur.u64_or("ttl_ms", 0) catch { std.json.Bad { .. } => 0 }
+    let include_superseded = cur.bool_or("include_superseded", false) catch { std.json.Bad { .. } => false }
+
+    if action.is_empty() {
+        return MemoryCliArgs { error: "memory: missing required parameter 'action'" }
+    }
+
+    let args: Vec<str> = ["--data", data_dir.clone()]
+    if action == "remember" || action == "observe" {
+        if content.trim().is_empty() {
+            return MemoryCliArgs { error: "memory/$action: missing required parameter 'content'" }
+        }
+        args.push(action.clone())
+        args.push(content.clone())
+        push_flag(mut args, "--tier", tier)
+        push_flag(mut args, "--subject", subject)
+        push_flag(mut args, "--predicate", predicate)
+        push_flag(mut args, "--object", object)
+        push_flag(mut args, "--entity-type", entity_type)
+        push_flag(mut args, "--source", source)
+        push_scope_flags(mut args, agent, user, project, session)
+        if ttl_ms > 0 { push_flag(mut args, "--ttl", "$ttl_ms") }
+        return MemoryCliArgs { args: move args }
+    }
+
+    if action == "recall" {
+        if query.trim().is_empty() {
+            return MemoryCliArgs { error: "memory/recall: missing required parameter 'query'" }
+        }
+        args.push("recall".clone())
+        args.push(query.clone())
+        if limit > 0 { push_flag(mut args, "--limit", "$limit") }
+        if token_budget > 0 { push_flag(mut args, "--budget", "$token_budget") }
+        if as_of > 0 { push_flag(mut args, "--as-of", "$as_of") }
+        push_flag(mut args, "--tier", tier)
+        push_scope_flags(mut args, agent, user, project, session)
+        if include_superseded { args.push("--include-superseded".clone()) }
+        return MemoryCliArgs { args: move args }
+    }
+
+    if action == "history" {
+        args.push("history".clone())
+        let key = if !id.trim().is_empty() { id.trim().clone() } else { subject.trim().clone() }
+        if !key.is_empty() { args.push(move key) }
+        push_scope_flags(mut args, agent, user, project, session)
+        return MemoryCliArgs { args: move args }
+    }
+
+    if action == "forget" {
+        if id.trim().is_empty() {
+            return MemoryCliArgs { error: "memory/forget: missing required parameter 'id'" }
+        }
+        args.push("forget".clone())
+        args.push(id.trim().clone())
+        return MemoryCliArgs { args: move args }
+    }
+
+    if action == "consolidate" {
+        args.push("consolidate".clone())
+        push_scope_flags(mut args, agent, user, project, session)
+        return MemoryCliArgs { args: move args }
+    }
+
+    if action == "stats" {
+        args.push("stats".clone())
+        return MemoryCliArgs { args: move args }
+    }
+
+    MemoryCliArgs { error: "memory: unknown action '$action' (use remember, observe, recall, history, forget, consolidate, or stats)" }
+}
+
+/// Execute a persistent memory operation through the Blood Brain Barrier binary.
+pub fn run_memory_tool(args_json: str, cwd: str) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let data_dir = bbb_data_dir()
+    let built = build_memory_cli_args(args_json, data_dir)
+    if !built.error.is_empty() {
+        return ToolResult { ok: false, output: built.error }
+    }
+    try { std.sys.Fs.make_dir_all(bbb_data_dir())? } catch { std.sys.IoError { .. } => () }
+    let bin = find_bbb_binary()
+    let res = run_cmd_capture(bin, built.args, cwd, 30)
+    if !res.ok && res.output.contains("Process error") {
+        return ToolResult {
+            ok: false,
+            output: "${res.output}\nHint: build the vendored Blood Brain Barrier binary with ./build.sh, or set RADSIM_BBB_BIN=/path/to/bbb.",
+        }
+    }
+    res
+}
