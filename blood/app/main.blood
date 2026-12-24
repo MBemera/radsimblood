@@ -88,7 +88,7 @@ pub fn main() -> u8 {
         }
 
         if cli.preview_banner {
-            play_boot_banner(true)
+            play_boot()
             return 0
         }
 

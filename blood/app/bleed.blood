@@ -1,0 +1,120 @@
+namespace radsim_blood
+
+// Boot bleed: glossy blood runs down over whatever is on the terminal, covers
+// it, then drains away to reveal the RadSim banner. The frames are rendered in
+// Baku (design/boot-bleed/) and drawn over the text with the Kitty graphics
+// protocol. Any key skips to the banner.
+
+const BLEED_FRAMES: u64 = 73
+const BLEED_COVER_FRAME: u64 = 43  // the screen is fully covered; the banner is swapped in here
+const BLEED_FRAME_NS: u64 = 33_000_000
+const BLEED_ID_BASE: u64 = 7300
+const BLEED_MIN_COLS: u64 = 70
+const BLEED_MIN_ROWS: u64 = 14
+
+pub fn bleed_frame_name(frame: u64) -> str {
+    if frame < 10 { "00$frame.png" } else if frame < 100 { "0$frame.png" } else { "$frame.png" }
+}
+
+/// Which frame to draw `elapsed` ns in, after `last`. Late frames are dropped,
+/// but the cover frame never is: the banner swap must stay hidden behind it.
+pub fn bleed_next_frame(elapsed: u64, last: u64) -> u64 {
+    let due = elapsed / BLEED_FRAME_NS
+    let next = if due > last { due } else { last + 1 }
+    if last < BLEED_COVER_FRAME && next > BLEED_COVER_FRAME { BLEED_COVER_FRAME } else { next }
+}
+
+/// Draw one frame file stretched over the whole window, above the text, then
+/// drop the previous one. The cursor must be at the top left.
+pub fn bleed_frame_seq(path: str, frame: u64, prev: Option<u64>, cols: u64, rows: u64) -> str {
+    let b64 = std.enc.base64_str(std.bytes.of_str(path).view_of(), std.enc.Base64.Standard)
+    let out = "\x1b_Ga=T,t=f,f=100,i=${BLEED_ID_BASE + frame},p=1,c=$cols,r=$rows,C=1,z=10,q=2;$b64\x1b\\"
+    if prev is .Some(p) { out.push(bleed_delete_seq(p)) }
+    out
+}
+
+priv fn bleed_delete_seq(frame: u64) -> str {
+    "\x1b_Ga=d,d=I,i=${BLEED_ID_BASE + frame},q=2\x1b\\"
+}
+
+priv fn bleed_write(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn bleed_key_pressed() -> bool needs { std.sys.Stdio } {
+    let one = std.bytes.Bytes.with_capacity(1)
+    let n = try { std.sys.Stdio.read_in_max(mut one, 1)? } catch { std.sys.IoError { .. } => 0 }
+    n > 0
+}
+
+/// Play the boot animation chosen by `animation_level`: full bleeds down the
+/// screen, subtle animates the banner in place, off prints it.
+pub fn play_boot() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let level = load_settings_string("animation_level", "subtle")
+    if level == "full" && play_bleed() { return }
+    play_boot_banner(level != "off")
+}
+
+/// Returns false, having drawn nothing, when this terminal can't show the bleed.
+priv fn play_bleed() -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !std.sys.Stdio.is_tty(0) || !supports_kitty_graphics() { return false }
+    // The terminal opens the frame files itself, so it must be on this machine.
+    if std.sys.Env.var("SSH_CONNECTION") is .Some(_) { return false }
+    let repo = self_source_dir(std.sys.Env.var("PWD") ?? ".")
+    if repo.is_empty() { return false }
+    let dir = std.path.join(repo, "blood/assets/bleed")
+    let last_frame = std.path.join(dir, bleed_frame_name(BLEED_FRAMES - 1))
+    if !(try { std.sys.Fs.exists(last_frame)? } catch { std.sys.IoError { .. } => false }) { return false }
+
+    // Read single keys without echo so that a key press can skip the animation.
+    // Helpers run in a background process group: without the trap, changing the
+    // terminal settings would suspend them (SIGTTOU).
+    let tty = run_cmd_capture("sh", ["-c", "trap '' TTOU; exec </dev/tty && stty size && stty -g && stty -icanon -echo -isig min 0 time 0"], "", 5)
+    if !tty.ok { return false }
+    let info = tty.output.trim().lines()
+    if info.len() < 2 { return false }
+    let restore_tty = info[1].trim().clone()
+    defer { let _r = run_cmd_capture("sh", ["-c", "trap '' TTOU; exec stty \"$$1\" </dev/tty", "sh", restore_tty.clone()], "", 5) }
+    let size = info[0].trim().split(" ")
+    if size.len() != 2 { return false }
+    let rows = size[0].parse_u64() ?? 0
+    let cols = size[1].parse_u64() ?? 0
+    if rows < BLEED_MIN_ROWS || cols < BLEED_MIN_COLS { return false }
+
+    bleed_write("$HIDE_CURSOR\x1b7")
+    let start = std.sys.Clock.now()
+    let frame: u64 = 0
+    let prev: Option<u64> = .None
+    let revealed = false
+    let skipped = false
+    while frame < BLEED_FRAMES && !skipped {
+        let due = start + frame * BLEED_FRAME_NS
+        let now = std.sys.Clock.now()
+        if now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+        let draw = bleed_frame_seq(std.path.join(dir, bleed_frame_name(frame)), frame, prev, cols, rows)
+        if frame == BLEED_COVER_FRAME {
+            bleed_write("$SYNC_BEGIN${bleed_reveal_seq(rows)}\x1b[H$draw\x1b8$SYNC_END")
+            revealed = true
+        } else {
+            bleed_write("$SYNC_BEGIN\x1b[H$draw\x1b8$SYNC_END")
+        }
+        prev = .Some(frame)
+        skipped = bleed_key_pressed()
+        frame = bleed_next_frame(std.sys.Clock.now() - start, frame)
+    }
+    let finish = if revealed { "" } else { bleed_reveal_seq(rows) }
+    let clear = if prev is .Some(p) { bleed_delete_seq(p) } else { "" }
+    bleed_write("$SYNC_BEGIN$finish$clear\x1b8$SYNC_END$SHOW_CURSOR")
+    true
+}
+
+/// Scroll the old text into the scrollback, then print the settled banner at the
+/// top and save the cursor below it.
+priv fn bleed_reveal_seq(rows: u64) -> str {
+    let out = "\x1b8"
+    for _ in 0..rows { out.push("\n") }
+    out.push("\x1b[H\x1b[J\n")
+    out.push(render_settled_banner_kitty())
+    out.push("\n\x1b7")
+    out
+}

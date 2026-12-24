@@ -812,6 +812,18 @@ pub fn render_settled_banner(truecolor: bool) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
+/// The settled banner with the HD emblem drawn as a Kitty graphics image.
+pub fn render_settled_banner_kitty() -> str {
+    let colors = default_banner_palette()
+    let lines = render_banner_frame_lines(colors, .None, 1.0, .None, true, true)
+    lines.push(render_hairline(colors, 1.0, true))
+    lines.push(render_bleed_drips(colors, 1.0, true))
+    let out = ""
+    for line in lines { out.push("$line\n") }
+    out.push(render_kitty_emblem_overlay(BANNER_HEIGHT + 2))
+    out
+}
+
 /// Backwards-compatible helper returning the settled TrueColor half-block banner.
 pub fn render_halfblock_banner_frame(_spec_phase: f32, _reveal: f32, _eye_glow: f32) -> str {
     render_settled_banner(true)
