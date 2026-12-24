@@ -152,6 +152,47 @@ pub fn setup_palettes() -> Vec<PaletteChoice> {
     ]
 }
 
+/// Install the Sanguine display typeface into ~/.local/share/fonts and refresh
+/// the font cache. Returns the installed path, or "" if unavailable.
+pub fn install_sanguine_font() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => return "",
+    }
+    if home.trim().is_empty() { return "" }
+    let pwd = std.sys.Env.var("PWD") ?? "."
+    let src_root = self_source_dir(pwd)
+    let source = if !src_root.is_empty() {
+        std.path.join(src_root, "design/fonts/Sanguine.ttf")
+    } else {
+        "design/fonts/Sanguine.ttf".clone()
+    }
+    let exists = try { std.sys.Fs.exists(source)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return "" }
+    let fonts_dir = std.path.join(std.path.join(home, ".local"), "share/fonts")
+    try { std.sys.Fs.make_dir_all(fonts_dir)? } catch { std.sys.IoError { .. } => return "" }
+    let dest = std.path.join(fonts_dir, "Sanguine.ttf")
+    // Leave an identical copy alone: its mtime tells running terminals apart
+    // from those started after the font was installed.
+    if run_cmd_capture("cmp", ["-s", source.clone(), dest.clone()], "", 15).ok { return dest }
+    let cp_res = run_cmd_capture("cp", [source, dest.clone()], "", 15)
+    if !cp_res.ok { return "" }
+    let _fc = run_cmd_capture("fc-cache", ["-f"], "", 30)
+    dest
+}
+
+// Terminals load the system font list once, at startup. Walk up to the hosting
+// terminal and succeed only if it started after Sanguine.ttf was installed;
+// otherwise every aliased letter would draw as a missing-glyph box.
+const SANGUINE_READY_SH: str = "f=$$HOME/.local/share/fonts/Sanguine.ttf; [ -f \"$$f\" ] || exit 1; age=$$(($$(date +%s) - $$(stat -c %Y \"$$f\"))); p=$$PPID; while [ \"$${p:-0}\" -gt 1 ]; do set -- $$(ps -o ppid=,etimes=,comm= -p \"$$p\"); case \"$$3\" in *ghostty*|kitty|alacritty|foot|wezterm*) [ \"$$2\" -lt \"$$age\" ]; exit;; esac; p=$$1; done; exit 1"
+
+/// Whether the hosting terminal can draw Sanguine. RADSIM_AGENT_FONT=force skips
+/// the check (for tmux or SSH, where the terminal process is not an ancestor).
+pub fn sanguine_terminal_ready() -> bool needs { std.sys.Env, std.sys.Process } {
+    if (std.sys.Env.var("RADSIM_AGENT_FONT") ?? "") == "force" { return true }
+    run_cmd_capture("sh", ["-c", SANGUINE_READY_SH], "", 5).ok
+}
+
 pub fn setup_font_profiles() -> Vec<FontProfileChoice> {
     [
         FontProfileChoice {
@@ -1455,6 +1496,13 @@ priv fn step_appearance(config_dir: str) -> bool needs { std.sys.Env, std.sys.Pr
             JsonFieldPair { key: "theme_font_profile", raw_value: json_encode_str(chosen.key) },
         ])
         setup_println("\n  ok Font profile: ${chosen.label}")
+    }
+
+    let installed_font = install_sanguine_font()
+    if !installed_font.is_empty() {
+        setup_println("  ok Sanguine font installed: $installed_font (family: Sanguine)")
+    } else {
+        setup_println("  Note: run `/font install` from the RadSim checkout to install the Sanguine font.")
     }
 
     setup_println("")

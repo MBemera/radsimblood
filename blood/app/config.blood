@@ -102,6 +102,10 @@ pub struct Config {
     pub auto_confirm: bool = false
     pub safe_mode: bool = false
     pub teach_mode: bool = false
+    pub agent_font_enabled: bool = true
+    /// Set at startup when the hosting terminal can actually draw Sanguine.
+    pub agent_font_ready: bool = false
+    pub agent_font_style: u64 = 0
     pub quiet: bool = false
     pub banner: bool = false
     pub no_context_files: bool = false
@@ -827,6 +831,11 @@ pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } 
     let api_key = resolve_inference_api_key_with_dotenv(provider, base_url.clone(), cli.api_key.clone(), dotenv)
     let auto_confirm = if cli.yes { true } else { parse_settings_bool(settings_raw.clone(), "auto_confirm", false) }
     let teach_mode = parse_settings_bool(settings_raw.clone(), "teach_mode", false)
+    let agent_font_raw = parse_settings_string(settings_raw.clone(), "agent_font_style", "classic")
+    let agent_font_lower = to_ascii_lower(agent_font_raw.trim())
+    let agent_font_off = agent_font_lower == "off" || agent_font_lower == "plain" || agent_font_lower == "mono" || agent_font_lower == "system" || agent_font_lower == "none"
+    let agent_font_enabled = !agent_font_off
+    let agent_font_style = agent_font_style_index(agent_font_raw)
     let max_turns_raw = parse_settings_u64(settings_raw.clone(), "max_turns", 50u64)
     let max_turns = if max_turns_raw < 5u64 {
         5u64
@@ -846,6 +855,8 @@ pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } 
         auto_confirm: auto_confirm,
         safe_mode: cli.safe,
         teach_mode: teach_mode,
+        agent_font_enabled: agent_font_enabled,
+        agent_font_style: agent_font_style,
         quiet: cli.quiet,
         banner: cli.banner,
         no_context_files: cli.no_context_files,
