@@ -152,32 +152,6 @@ pub fn setup_palettes() -> Vec<PaletteChoice> {
     ]
 }
 
-/// Install the Sanguine display typeface into ~/.local/share/fonts and refresh
-/// the font cache. Returns the installed path, or "" if unavailable.
-pub fn install_sanguine_font() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let home = match std.sys.Env.var("HOME") {
-        .Some(h) => h,
-        .None => return "",
-    }
-    if home.trim().is_empty() { return "" }
-    let pwd = std.sys.Env.var("PWD") ?? "."
-    let src_root = self_source_dir(pwd)
-    let source = if !src_root.is_empty() {
-        std.path.join(src_root, "design/fonts/Sanguine.ttf")
-    } else {
-        "design/fonts/Sanguine.ttf".clone()
-    }
-    let exists = try { std.sys.Fs.exists(source)? } catch { std.sys.IoError { .. } => false }
-    if !exists { return "" }
-    let fonts_dir = std.path.join(std.path.join(home, ".local"), "share/fonts")
-    try { std.sys.Fs.make_dir_all(fonts_dir)? } catch { std.sys.IoError { .. } => return "" }
-    let dest = std.path.join(fonts_dir, "Sanguine.ttf")
-    let cp_res = run_cmd_capture("cp", [source, dest.clone()], "", 15)
-    if !cp_res.ok { return "" }
-    let _fc = run_cmd_capture("fc-cache", ["-f"], "", 30)
-    dest
-}
-
 pub fn setup_font_profiles() -> Vec<FontProfileChoice> {
     [
         FontProfileChoice {
@@ -1481,13 +1455,6 @@ priv fn step_appearance(config_dir: str) -> bool needs { std.sys.Env, std.sys.Pr
             JsonFieldPair { key: "theme_font_profile", raw_value: json_encode_str(chosen.key) },
         ])
         setup_println("\n  ok Font profile: ${chosen.label}")
-    }
-
-    let installed_font = install_sanguine_font()
-    if !installed_font.is_empty() {
-        setup_println("  ok Sanguine font installed: $installed_font (family: Sanguine)")
-    } else {
-        setup_println("  Note: run `/font install` from the RadSim checkout to install the Sanguine font.")
     }
 
     setup_println("")
