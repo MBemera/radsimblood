@@ -65,23 +65,23 @@ pub fn self_status_text(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
     }
     out.push("BBB memory binary: $bbb\n")
     out.push("Vendored BBB source: vendor/blood-brain-barrier\n")
-    out.push("Blood language: 0.0.19 (native language, linear types, algebraic effects)\n")
+    out.push("Blood language: 0.0.25 (native language, linear types, algebraic effects)\n")
     out.push("Self-improvement commands:\n")
-    out.push("  blood guide | blood guide std | blood guide list\n")
+    out.push("  blood guide | blood guide std | blood show --sig <sym>\n")
     out.push("  cd <repo>/blood && blood check app/\n")
     out.push("  cd <repo>/blood && blood test app/radsim_tests.blood\n")
     out.push("  cd <repo> && ./build.sh\n")
     out
 }
 
-/// Run a self-hosting operation in Blood: check, test, build, or status.
+/// Run a self-hosting operation in Blood: status, check, test, verify, build, or smoke.
 pub fn run_blood_self(action: str, cwd: str) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let act = action.trim()
     if act.is_empty() || act == "status" {
         return ToolResult { ok: true, output: self_status_text(cwd) }
     }
-    if act != "check" && act != "test" && act != "build" {
-        return ToolResult { ok: false, output: "blood_self: unknown action '$act' (use status, check, test, or build)" }
+    if act != "check" && act != "test" && act != "verify" && act != "build" && act != "smoke" {
+        return ToolResult { ok: false, output: "blood_self: unknown action '$act' (use status, check, test, verify, build, or smoke)" }
     }
     let src = self_source_dir(cwd)
     if src.is_empty() {
@@ -92,12 +92,17 @@ pub fn run_blood_self(action: str, cwd: str) -> ToolResult needs { std.sys.Env, 
     }
     let shell_prefix = "export PATH=\"$$HOME/.blood/bin:$$PATH\"; if [ -x \"$$HOME/.blood/bin/blood-cc-lld\" ]; then export BLOOD_CC=\"$$HOME/.blood/bin/blood-cc-lld\"; fi; "
     if act == "check" {
-        let res = run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}exec blood check app/"], std.path.join(src, "blood"), 180)
-        return res
+        return run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}exec blood check app/"], std.path.join(src, "blood"), 180)
     }
     if act == "test" {
-        let res = run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}exec blood test app/radsim_tests.blood"], std.path.join(src, "blood"), 300)
-        return res
+        return run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}exec blood test app/radsim_tests.blood"], std.path.join(src, "blood"), 300)
+    }
+    if act == "verify" {
+        return run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}blood check app/ && blood test app/radsim_tests.blood"], std.path.join(src, "blood"), 300)
+    }
+    if act == "smoke" {
+        let bin = std.path.join(src, "blood/bin/radsim-blood")
+        return run_cmd_capture(bin, ["--version"], src, 15)
     }
     if act == "build" {
         let res = run_cmd_capture("/bin/sh", ["-c", "${shell_prefix}exec ./build.sh"], src, 360)

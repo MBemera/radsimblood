@@ -10,27 +10,120 @@ pub struct AgentSession {
     pub tool_state: ToolState = ToolState {}
     pub total_input_tokens: u64 = 0
     pub total_output_tokens: u64 = 0
+    pub last_prompt_tokens: u64 = 0
+    pub context_limit_tokens: u64 = 128000
     pub turn_token_history: Vec<u64> = []
     pub api_calls: u64 = 0
     pub last_turn_output_tokens: u64 = 0
     pub last_turn_ms: u64 = 0
     pub last_tokens_per_sec: f32 = 0.0
-    pub memory_cache_query: str = ""
-    pub memory_cache_ctx: str = ""
+    pub bbb_probed: bool = false
+    pub bbb_has_data: bool = false
+    pub bbb_bin: str = ""
+    pub memory_cache_queries: Vec<str> = []
+    pub memory_cache_ctxs: Vec<str> = []
+    pub skills_loaded: bool = false
+    pub cached_skills: Vec<LearnedSkill> = []
 }
 
-/// Session-cached BBB recall: checks the cache first, otherwise spawns bbb once
-/// and remembers the result. Invalidated after memory tool writes.
+/// Session-cached BBB recall: probes the BBB store once per session and maintains
+/// a bounded 8-entry query cache. Invalidated after memory tool writes.
 priv fn recall_memory_cached(mut sess: AgentSession, query: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !auto_memory_enabled() { return "" }
     let q = query.trim()
     if q.is_empty() { return "" }
-    if !sess.memory_cache_query.is_empty() && sess.memory_cache_query == q {
-        return sess.memory_cache_ctx.clone()
+    for i in 0..sess.memory_cache_queries.len() {
+        if sess.memory_cache_queries[i] == q {
+            return sess.memory_cache_ctxs[i].clone()
+        }
     }
-    let ctx = auto_memory_context(q.clone())
-    sess.memory_cache_query = q.clone()
-    sess.memory_cache_ctx = ctx.clone()
+    let data_dir = bbb_data_dir()
+    if !sess.bbb_probed {
+        sess.bbb_has_data = bbb_store_has_data(data_dir.clone())
+        if sess.bbb_has_data {
+            sess.bbb_bin = find_bbb_binary()
+        }
+        sess.bbb_probed = true
+    }
+    if !sess.bbb_has_data || sess.bbb_bin.is_empty() {
+        return ""
+    }
+    let ctx = auto_memory_recall_at(q.clone(), data_dir, sess.cwd, sess.bbb_bin.clone())
+    if sess.memory_cache_queries.len() >= 8 {
+        sess.memory_cache_queries.clear()
+        sess.memory_cache_ctxs.clear()
+    }
+    sess.memory_cache_queries.push(q.clone())
+    sess.memory_cache_ctxs.push(ctx.clone())
     ctx
+}
+
+/// Session-cached skill lookup so skills.json is read once per session until mutated.
+priv fn render_skill_context_cached(mut sess: AgentSession, query: str, max_items: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !sess.skills_loaded {
+        sess.cached_skills = load_skills()
+        sess.skills_loaded = true
+    }
+    if sess.cached_skills.is_empty() { return "" }
+    let ranked = rank_skills(sess.cached_skills, query)
+    let cap = if max_items == 0 { 3 } else { max_items }
+    let chosen: Vec<LearnedSkill> = []
+    for s in ranked {
+        if chosen.len() >= cap { break }
+        if skill_match_score(s.trigger, query, s.successes) >= 40 {
+            chosen.push(s.clone())
+        }
+    }
+    if chosen.is_empty() { return "" }
+    let out = "## Learned procedures (recalled for speed)\n"
+    for s in chosen {
+        let steps_view = if s.steps.len() > 400 {
+            let cut = s.steps.floor_char_boundary(400)
+            "${s.steps[0..cut]}..."
+        } else {
+            s.steps.clone()
+        }
+        out.push("- ${s.trigger} (${s.successes} ok): $steps_view\n")
+    }
+    out
+}
+
+/// Rough token estimate (~4 bytes/token) for context-window budgeting.
+pub fn estimate_context_tokens(messages: [ChatMessage], sys_len: u64) -> u64 {
+    let bytes = sys_len + 4096
+    for m in messages {
+        bytes += m.content.len() + 32
+        for tc in m.tool_calls {
+            bytes += tc.name.len() + tc.arguments.len() + 24
+        }
+    }
+    bytes / 4
+}
+
+/// Compact older tool results in-place when context approaches the budget so
+/// long sessions never overflow the model's context window. Returns compacted count.
+pub fn compact_messages_if_needed(mut sess: AgentSession, force: bool) -> u64 {
+    let est = estimate_context_tokens(sess.messages, sess.system_prompt.len())
+    let threshold = (sess.context_limit_tokens * 70) / 100
+    if !force && est < threshold {
+        return 0
+    }
+    if sess.messages.len() <= 6 {
+        return 0
+    }
+    let keep_tail: u64 = 6
+    let end_idx = sess.messages.len() - keep_tail
+    let compacted: u64 = 0
+    for i in 0..end_idx {
+        if sess.messages[i].role == "tool" && sess.messages[i].content.len() > 400 {
+            let orig_len = sess.messages[i].content.len()
+            let cut = sess.messages[i].content.floor_char_boundary(220)
+            let head = sess.messages[i].content[0..cut].clone().replace("\n", " ")
+            sess.messages[i].content = "[compacted tool output (${orig_len} bytes): ${head}...]"
+            compacted += 1
+        }
+    }
+    compacted
 }
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
@@ -79,7 +172,6 @@ pub fn run_agent_turn(
     user_input: str,
     print_mode: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client } {
-    sess.messages.push(ChatMessage { role: "user", content: user_input.clone() })
     let turn_start_ns = std.sys.Clock.now()
     sess.last_turn_output_tokens = 0
     sess.last_turn_ms = 0
@@ -88,43 +180,53 @@ pub fn run_agent_turn(
         start_turn_chrome(sess.cfg.provider.as_str(), sess.cfg.model)
     }
 
-    // Automatic BBB recall at turn start and before tool calls; pending recalls
-    // are injected into the next model request. Failures never block the turn.
+    // Automatic BBB recall + cached learned skill lookup. Inject dynamic context
+    // into the user turn (not system_prompt) so KV/prompt-cache prefixes stay stable.
     let turn_memory_ctx = recall_memory_cached(mut sess, user_input.clone())
-    let skill_ctx = render_skill_context(user_input.clone(), 3)
-    let pending_memory_ctx = ""
+    let skill_ctx = render_skill_context_cached(mut sess, user_input.clone(), 3)
+    let user_msg_text = user_input.clone()
+    if !skill_ctx.is_empty() || !turn_memory_ctx.is_empty() {
+        let enriched = ""
+        if !skill_ctx.is_empty() {
+            enriched.push(skill_ctx)
+            enriched.push("\n")
+        }
+        if !turn_memory_ctx.is_empty() {
+            enriched.push(turn_memory_ctx)
+            enriched.push("\n")
+        }
+        enriched.push(user_input)
+        user_msg_text = enriched
+    }
+    sess.messages.push(ChatMessage { role: "user", content: user_msg_text })
+
+    let base_sys = if sess.cfg.teach_mode && !sess.system_prompt.contains("Teach mode is ON") {
+        let s = sess.system_prompt.clone()
+        s.push("\n\n## Teach mode is ON. Explain what you are doing and why as you work, annotate important edits, and keep the user oriented.")
+        s
+    } else {
+        sess.system_prompt.clone()
+    }
 
     let step: u64 = 0
     while step < sess.cfg.max_turns {
+        let compacted = compact_messages_if_needed(mut sess, false)
+        if compacted > 0 && !print_mode && !sess.cfg.quiet {
+            write_stdout("  \x1b[2m⚡ compacted $compacted older tool output(s) to preserve context\x1b[0m\n")
+        }
+
         if !print_mode && !sess.cfg.quiet {
             let spin = spinner_frame(step)
             write_stdout("  $spin \x1b[2mthinking (${sess.cfg.model})...\x1b[0m\r")
         }
 
-        let eff_sys = sess.system_prompt.clone()
-        if !skill_ctx.is_empty() {
-            eff_sys.push("\n\n")
-            eff_sys.push(skill_ctx.clone())
-        }
-        if !turn_memory_ctx.is_empty() {
-            eff_sys.push("\n\n")
-            eff_sys.push(turn_memory_ctx.clone())
-        }
-        if !pending_memory_ctx.is_empty() && pending_memory_ctx != turn_memory_ctx {
-            eff_sys.push("\n\n")
-            eff_sys.push(pending_memory_ctx.clone())
-        }
-        if sess.cfg.teach_mode && !eff_sys.contains("Teach mode is ON") {
-            eff_sys.push("\n\n## Teach mode is ON. Explain what you are doing and why as you work, annotate important edits, and keep the user oriented.")
-        }
-
         let t0 = std.sys.Clock.now()
-        let resp = send_chat_request(sess.cfg, eff_sys.clone(), sess.messages, sess.tools_json, !print_mode)
+        let resp = send_chat_request(sess.cfg, base_sys.clone(), sess.messages, sess.tools_json, !print_mode)
         sess.api_calls += 1
         sess.last_turn_ms += (std.sys.Clock.now() - t0) / 1_000_000
         if resp.error is .Some(_) && resp.stop_reason == "error" {
             let rt0 = std.sys.Clock.now()
-            resp = send_chat_request(sess.cfg, eff_sys.clone(), sess.messages, sess.tools_json, !print_mode)
+            resp = send_chat_request(sess.cfg, base_sys.clone(), sess.messages, sess.tools_json, !print_mode)
             sess.api_calls += 1
             sess.last_turn_ms += (std.sys.Clock.now() - rt0) / 1_000_000
         }
@@ -143,6 +245,11 @@ pub fn run_agent_turn(
 
         sess.total_input_tokens += resp.usage.input_tokens
         sess.total_output_tokens += resp.usage.output_tokens
+        if resp.usage.input_tokens > 0 {
+            sess.last_prompt_tokens = resp.usage.input_tokens + resp.usage.output_tokens
+        } else {
+            sess.last_prompt_tokens = estimate_context_tokens(sess.messages, base_sys.len())
+        }
         let turn_toks = resp.usage.input_tokens + resp.usage.output_tokens
         if turn_toks > 0 {
             sess.turn_token_history.push(turn_toks)
@@ -179,21 +286,16 @@ pub fn run_agent_turn(
             }
             let elapsed_ms = (std.sys.Clock.now() - turn_start_ns) / 1_000_000
             let learned = learn_from_turn(user_input.clone(), sess.messages, elapsed_ms)
-            if !learned.is_empty() && !print_mode && !sess.cfg.quiet && sess.cfg.verbose {
-                write_stdout("  \x1b[2mlearned skill: $learned\x1b[0m\n")
+            if !learned.is_empty() {
+                sess.skills_loaded = false
+                if !print_mode && !sess.cfg.quiet && sess.cfg.verbose {
+                    write_stdout("  \x1b[2mlearned skill: $learned\x1b[0m\n")
+                }
             }
             if !print_mode {
                 finish_turn_chrome(sess.cfg.provider.as_str(), sess.cfg.model, true, elapsed_ms, !sess.cfg.quiet)
             }
             return true
-        }
-
-        // Always check BBB memory before executing tool calls. This reuses the
-        // fresh per-turn recall cached from bbb (and refreshes after memory writes)
-        // so multiple tool rounds do not respawn bbb redundantly.
-        let pretool_ctx = recall_memory_cached(mut sess, user_input.clone())
-        if !pretool_ctx.is_empty() {
-            pending_memory_ctx = pretool_ctx
         }
 
         // Print any intermediate assistant commentary before tool execution
@@ -205,13 +307,11 @@ pub fn run_agent_turn(
             }
         }
 
-        // Execute each requested tool call and append tool result message
+        // Execute each requested tool call and append bounded tool result message
         let tool_total = resp.tool_calls.len()
         let tool_done: u64 = 0
         for tc in resp.tool_calls {
-            tool_done += 1
             if !print_mode {
-                tool_chrome(sess.cfg.provider.as_str(), sess.cfg.model, tool_done, tool_total)
                 write_stdout("  \x1b[38;2;225;29;72m▸\x1b[0m \x1b[1m${tc.name}\x1b[0m")
                 if sess.cfg.verbose {
                     write_stdout(" \x1b[2m${tc.arguments}\x1b[0m")
@@ -220,14 +320,17 @@ pub fn run_agent_turn(
             }
 
             let res = execute_tool(tc.name, tc.arguments, sess.cfg, mut sess.tool_state)
+            tool_done += 1
 
             if !print_mode {
+                tool_chrome(sess.cfg.provider.as_str(), sess.cfg.model, tool_done, tool_total)
                 let badge = if res.ok { "\x1b[32m✓\x1b[0m" } else { "\x1b[31m✗\x1b[0m" }
-                let preview = if res.output.len() > 140 {
-                    let cut = res.output.floor_char_boundary(140)
-                    "${res.output[0..cut]}..."
+                let clean_out = strip_ansi_text(res.output)
+                let preview = if clean_out.len() > 140 {
+                    let cut = clean_out.floor_char_boundary(140)
+                    "${clean_out[0..cut]}..."
                 } else {
-                    res.output.clone()
+                    clean_out
                 }
                 let one_line = preview.replace("\n", " ↵ ")
                 write_stdout("    $badge \x1b[2m$one_line\x1b[0m\n")
@@ -245,14 +348,16 @@ pub fn run_agent_turn(
             }
 
             if tc.name == "memory" {
-                // Memory writes invalidate the cached recall so the next step refreshes from bbb.
-                sess.memory_cache_query = ""
-                sess.memory_cache_ctx = ""
+                sess.bbb_probed = false
+                sess.memory_cache_queries.clear()
+                sess.memory_cache_ctxs.clear()
+            } else if tc.name == "skill" {
+                sess.skills_loaded = false
             }
 
             sess.messages.push(ChatMessage {
                 role: "tool",
-                content: res.output,
+                content: cap_tool_output(res.output, 24576),
                 tool_call_id: tc.id.clone(),
             })
         }
@@ -1316,14 +1421,35 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
         }
         let text = text_opt ?? ""
         write_stdout("  Last written file: $target\n")
-        let lines = text.lines()
+        let lang = if target.ends_with(".blood") || target.ends_with(".rs") { "rust" }
+            else if target.ends_with(".py") { "python" }
+            else if target.ends_with(".ts") || target.ends_with(".tsx") { "typescript" }
+            else if target.ends_with(".js") || target.ends_with(".mjs") { "javascript" }
+            else if target.ends_with(".json") { "json" }
+            else if target.ends_with(".sh") { "bash" }
+            else if target.ends_with(".go") { "go" }
+            else { "" }
+        let highlighted = if !lang.is_empty() && truecolor_enabled() {
+            highlight_code_ansi(lang, text)
+        } else {
+            text
+        }
+        let lines = highlighted.lines()
         let shown = if lines.len() > 200 { 200u64 } else { lines.len() }
         for i in 0..shown {
-            write_stdout("  ${i + 1}: ${lines[i]}\n")
+            write_stdout("  \x1b[2m${i + 1}:\x1b[0m ${lines[i]}\n")
         }
         if lines.len() > shown {
             write_stdout("  ... (${lines.len() - shown} more lines)\n")
         }
+        return true
+    }
+
+    if cmd == "/compact" {
+        let count = compact_messages_if_needed(mut sess, true)
+        let est = estimate_context_tokens(sess.messages, sess.system_prompt.len())
+        sess.last_prompt_tokens = est
+        write_stdout("  \x1b[32m✓\x1b[0m Compacted $count tool output(s). Estimated context: ~${format_tokens_compact(est)} tok.\n")
         return true
     }
 
@@ -1505,7 +1631,12 @@ pub fn handle_slash_command(mut sess: AgentSession, line: str) -> bool needs { s
     }
 
     if cmd == "/undo" {
-        write_stdout("  Undo is not available yet: RadSim Blood has no file snapshot store.\n")
+        let res = undo_last_file_edit(mut sess.tool_state, false)
+        let badge = if res.ok { "\x1b[32m✓\x1b[0m" } else { "\x1b[33m!\x1b[0m" }
+        write_stdout("  $badge ${res.output}\n")
+        if !res.diff_preview.is_empty() {
+            write_stdout(res.diff_preview)
+        }
         return true
     }
 
@@ -1542,7 +1673,186 @@ priv fn print_agent_font_notice() needs { std.sys.Stdio } {
     write_stdout("  \x1b[33m!\x1b[0m This terminal started before Sanguine was installed, or can't be checked, so replies stay plain.\n    Close every window of the terminal app and reopen it (or set RADSIM_AGENT_FONT=force).\n")
 }
 
-pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client } {
+priv fn repl_terminal_cols() -> u64 needs { std.sys.Fs, std.sys.Tty } {
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open("/dev/tty", std.sys.OpenHow.Read)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else { return 100 }
+    let cols: u64 = try {
+        let ws = std.sys.Tty.winsize(fd)?
+        if ws.cols > 20 { ws.cols.to_u64() } else { 100 }
+    } catch {
+        std.sys.IoError { .. } => 100,
+    }
+    let _c = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    cols
+}
+
+priv fn toggle_reasoning_and_persist(mut sess: AgentSession) needs { std.sys.Env, std.sys.Fs } {
+    sess.cfg.show_reasoning = !sess.cfg.show_reasoning
+    let _saved = save_setting("show_reasoning", bool_setting_literal(sess.cfg.show_reasoning))
+}
+
+/// Interactive TTY prompt reader with live Pop Task Bar and clickable/hotkey
+/// ON/OFF reasoning toggle (click the THINK pill or press Alt+R / Ctrl+T).
+priv fn read_prompt_with_pop_bar(mut sess: AgentSession) -> Option<str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        write_stdout("\x1b[38;2;225;29;72m❯\x1b[0m \x1b[38;2;255;241;242mradsim>\x1b[0m ")
+        let line = read_stdin_line()
+        if line.is_empty() { return .None }
+        return .Some(line)
+    }
+
+    let cols = repl_terminal_cols()
+    let ctx_tok = if sess.last_prompt_tokens > 0 {
+        sess.last_prompt_tokens
+    } else {
+        estimate_context_tokens(sess.messages, sess.system_prompt.len())
+    }
+    let bar = render_pop_task_bar(sess.cfg.model, ctx_tok, sess.context_limit_tokens, sess.tool_state.todos, sess.cfg.show_reasoning, cols)
+    let prompt_str = "\x1b[38;2;225;29;72m❯\x1b[0m \x1b[38;2;255;241;242mradsim>\x1b[0m "
+    write_stdout("${bar.rendered}\n$prompt_str")
+
+    let tty_fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open("/dev/tty", std.sys.OpenHow.Read)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(tty_fd) = tty_fd_opt else {
+        let line = read_stdin_line()
+        return .Some(line)
+    }
+    let saved_mode_opt: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(tty_fd)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(saved_mode) = saved_mode_opt else {
+        let _c = try { std.sys.Fs.close(move tty_fd)? } catch { std.sys.IoError { .. } => () }
+        let line = read_stdin_line()
+        return .Some(line)
+    }
+    let mouse_on = ux_enabled()
+    if mouse_on {
+        write_stdout(osc_mouse_on())
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let one = std.bytes.Bytes.with_capacity(4)
+    let eof = false
+
+    loop {
+        one.clear()
+        let n = try { std.sys.Stdio.read_in_max(mut one, 1)? } catch {
+            std.sys.IoError { .. } => { eof = true; break },
+        }
+        if n == 0 {
+            eof = true
+            break
+        }
+        let b = one.view_of()[0]
+        if b == '\r' || b == '\n' {
+            write_stdout("\r\n")
+            break
+        }
+        if b == 4u8 {
+            // Ctrl+D
+            if buf.len() == 0 {
+                eof = true
+                write_stdout("\r\n")
+                break
+            }
+            continue
+        }
+        if b == 3u8 {
+            // Ctrl+C clears current line
+            buf.clear()
+            write_stdout("\r\x1b[2K$prompt_str")
+            continue
+        }
+        if b == 21u8 {
+            // Ctrl+U clears current line
+            buf.clear()
+            write_stdout("\r\x1b[2K$prompt_str")
+            continue
+        }
+        if b == 20u8 {
+            // Ctrl+T: quick toggle reasoning ON/OFF and repaint Pop Task Bar in place
+            toggle_reasoning_and_persist(mut sess)
+            bar = render_pop_task_bar(sess.cfg.model, ctx_tok, sess.context_limit_tokens, sess.tool_state.todos, sess.cfg.show_reasoning, cols)
+            let cur_text = buf.to_str() catch { std.Malformed { .. } => "" }
+            write_stdout("\x1b[1A\r\x1b[2K${bar.rendered}\r\n\x1b[2K$prompt_str$cur_text")
+            continue
+        }
+        if b == 127u8 || b == 8u8 {
+            // Backspace (UTF-8 aware pop)
+            if buf.len() > 0 {
+                let s = buf.to_str() catch { std.Malformed { .. } => "" }
+                if !s.is_empty() {
+                    let cut = s.floor_char_boundary(s.len() - 1)
+                    let trimmed_s = s[0..cut].clone()
+                    buf.clear()
+                    buf.push_str(trimmed_s)
+                    write_stdout("\r\x1b[2K$prompt_str$trimmed_s")
+                }
+            }
+            continue
+        }
+        if b == 27u8 {
+            // Escape sequence: Alt+R or SGR mouse click CSI < btn;col;row M
+            one.clear()
+            let n2 = try { std.sys.Stdio.read_in_max(mut one, 1)? } catch { std.sys.IoError { .. } => 0 }
+            if n2 == 0 { continue }
+            let b2 = one.view_of()[0]
+            if b2 == 'r' || b2 == 'R' {
+                // Alt+R: instant toggle reasoning ON/OFF + repaint pop bar in place
+                toggle_reasoning_and_persist(mut sess)
+                bar = render_pop_task_bar(sess.cfg.model, ctx_tok, sess.context_limit_tokens, sess.tool_state.todos, sess.cfg.show_reasoning, cols)
+                let cur_text = buf.to_str() catch { std.Malformed { .. } => "" }
+                write_stdout("\x1b[1A\r\x1b[2K${bar.rendered}\r\n\x1b[2K$prompt_str$cur_text")
+                continue
+            }
+            if b2 == '[' {
+                let seq = std.bytes.Bytes.with_capacity(32)
+                let k: u64 = 0
+                while k < 32 {
+                    one.clear()
+                    let nk = try { std.sys.Stdio.read_in_max(mut one, 1)? } catch { std.sys.IoError { .. } => 0 }
+                    if nk == 0 { break }
+                    let sb = one.view_of()[0]
+                    seq.push_byte(sb)
+                    if (sb >= 64u8 && sb <= 126u8) { break }
+                    k += 1
+                }
+                let seq_s = seq.to_str() catch { std.Malformed { .. } => "" }
+                if parse_sgr_mouse_body(seq_s) is .Some(ev) {
+                    // Left mouse press on the reasoning pill (or its [click/Alt+R] hint)
+                    if ev.pressed && ev.button == 0 && ev.col + 1 >= bar.pill_start_col && ev.col <= bar.pill_end_col + 15 {
+                        toggle_reasoning_and_persist(mut sess)
+                        bar = render_pop_task_bar(sess.cfg.model, ctx_tok, sess.context_limit_tokens, sess.tool_state.todos, sess.cfg.show_reasoning, cols)
+                        let cur_text = buf.to_str() catch { std.Malformed { .. } => "" }
+                        write_stdout("\x1b[1A\r\x1b[2K${bar.rendered}\r\n\x1b[2K$prompt_str$cur_text")
+                    }
+                }
+            }
+            continue
+        }
+        if b >= 32u8 {
+            buf.push_byte(b)
+            let ch_s = one.to_str() catch { std.Malformed { .. } => "" }
+            write_stdout(ch_s)
+        }
+    }
+
+    if mouse_on {
+        write_stdout(osc_mouse_off())
+    }
+    let _r = try { std.sys.Tty.restore(tty_fd, saved_mode)? } catch { std.sys.IoError { .. } => () }
+    let _c = try { std.sys.Fs.close(move tty_fd)? } catch { std.sys.IoError { .. } => () }
+    if eof && buf.len() == 0 {
+        return .None
+    }
+    let res = buf.to_str() catch { std.Malformed { .. } => "" }
+    .Some(res)
+}
+
+pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client } {
     if sess.cfg.quiet && !sess.cfg.banner {
         print_compact_header(sess.cfg)
     } else {
@@ -1551,15 +1861,14 @@ pub fn run_repl(mut sess: AgentSession) needs { std.sys.Fs, std.sys.Env, std.sys
         play_boot()
     }
     idle_chrome(sess.cfg.provider.as_str(), sess.cfg.model)
-    write_stdout("  Type a prompt, or \x1b[38;2;225;29;72m/help\x1b[0m for commands, \x1b[38;2;225;29;72m/exit\x1b[0m to quit.\n\n")
+    write_stdout("  Type a prompt, \x1b[38;2;225;29;72mAlt+R\x1b[0m or click \x1b[38;2;225;29;72mTHINK\x1b[0m to toggle reasoning, \x1b[38;2;225;29;72m/help\x1b[0m for commands.\n\n")
 
     loop (running: bool = true) {
         if !running { break }
-        write_stdout("\x1b[38;2;225;29;72m❯\x1b[0m \x1b[38;2;255;241;242mradsim>\x1b[0m ")
-        let line = read_stdin_line()
+        let line_opt = read_prompt_with_pop_bar(mut sess)
+        let .Some(line) = line_opt else { break }
         let trimmed = line.trim()
         if trimmed.is_empty() {
-            // Check if stdin reached EOF when non-tty
             if !std.sys.Stdio.is_tty(0) { break }
             continue(true)
         }

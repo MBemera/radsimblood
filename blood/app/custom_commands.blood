@@ -159,7 +159,8 @@ pub fn decode_custom_commands_json(raw: str) -> Vec<CustomCommand> {
         return out
     }
     let arr_opt = cur.opt_field("commands") catch { std.json.Bad { .. } => .None }
-    if arr_opt is .Some(arr) {
+    if arr_opt is .Some(arr_v) {
+        let arr = arr_v
         loop (i: u64 = 0) {
             let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
             let .Some(item) = elem_opt else { break }

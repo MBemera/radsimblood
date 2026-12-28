@@ -149,7 +149,8 @@ pub fn decode_skills_json(raw: str) -> Vec<LearnedSkill> {
         return out
     }
     let arr_opt = cur.opt_field("skills") catch { std.json.Bad { .. } => .None }
-    if arr_opt is .Some(arr) {
+    if arr_opt is .Some(arr_v) {
+        let arr = arr_v
         loop (i: u64 = 0) {
             let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
             let .Some(item) = elem_opt else { break }
@@ -266,6 +267,15 @@ pub fn skill_match_score(trigger: str, query: str, successes: u64) -> u64 {
     if q.len() >= 4 && t.contains(q) {
         return 50 + bonus_cap
     }
+    // Anomaly pkg/fuzzy fallback for partial stems and typos.
+    let fm = fuzzy.Matcher.new(.Insensitive)
+    let qb: [u8] = q
+    let tb: [u8] = t
+    if fm.score_only(qb, tb) is .Some(fs) {
+        if fs >= 40 {
+            return 40 + bonus_cap
+        }
+    }
     0
 }
 
@@ -286,24 +296,39 @@ pub fn find_skill_index(skills: [LearnedSkill], id_or_trigger: str) -> Option<u6
     .None
 }
 
+priv struct ScoredSkill {
+    pub skill: LearnedSkill
+    pub score: u64
+}
+
 pub fn rank_skills(skills: [LearnedSkill], query: str) -> Vec<LearnedSkill> {
-    let ranked: Vec<LearnedSkill> = []
+    let scored: Vec<ScoredSkill> = []
     for s in skills {
-        let score = skill_match_score(s.trigger, query, s.successes)
-        if score > 0 {
-            ranked.push(s.clone())
+        let base = skill_match_score(s.trigger, query, s.successes)
+        if base > 0 {
+            // Adjust by reliability (successes vs failures) so failing skills rank lower.
+            let total = s.successes + s.failures
+            let adj = if total > 0 && s.failures > 0 {
+                let pct = (s.successes * 100) / total
+                (base * (40 + (pct * 60) / 100)) / 100
+            } else {
+                base
+            }
+            scored.push(ScoredSkill { skill: s.clone(), score: adj })
         }
     }
-    ranked.sort_by { a, b =>
-        let sa = skill_match_score(a.trigger, query, a.successes)
-        let sb = skill_match_score(b.trigger, query, b.successes)
-        if sa != sb {
-            sb.cmp(sa)
-        } else if a.successes != b.successes {
-            b.successes.cmp(a.successes)
+    scored.sort_by { a, b =>
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else if a.skill.successes != b.skill.successes {
+            b.skill.successes.cmp(a.skill.successes)
         } else {
-            a.trigger.cmp(b.trigger)
+            a.skill.trigger.cmp(b.skill.trigger)
         }
+    }
+    let ranked: Vec<LearnedSkill> = []
+    for item in scored {
+        ranked.push(item.skill.clone())
     }
     ranked
 }

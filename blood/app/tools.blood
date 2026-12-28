@@ -6,10 +6,61 @@ pub struct TodoItem {
     pub status: str
 }
 
+pub struct FileSnapshot {
+    pub path: str
+    pub existed: bool
+    pub prev_content: str
+}
+
 pub struct ToolState {
     pub todos: Vec<TodoItem> = []
     pub next_todo_id: u64 = 1
     pub completed_summary: Option<str> = .None
+    pub snapshots: Vec<FileSnapshot> = []
+}
+
+/// Record a pre-edit file snapshot on ToolState (capped at 32 entries) so /undo
+/// and undo_last_edit can cleanly roll back any file edit.
+pub fn record_file_snapshot(mut state: ToolState, path: str, existed: bool, prev_content: str) {
+    if state.snapshots.len() >= 32 {
+        // Drop oldest half when cap is reached to avoid O(N) shift on every write.
+        let kept: Vec<FileSnapshot> = []
+        for i in 16..state.snapshots.len() {
+            kept.push(state.snapshots[i].clone())
+        }
+        state.snapshots = move kept
+    }
+    state.snapshots.push(FileSnapshot { path: path.clone(), existed: existed, prev_content: prev_content.clone() })
+}
+
+/// Roll back the most recent file edit recorded in ToolState.
+pub fn undo_last_file_edit(mut state: ToolState, print_mode: bool) -> ToolResult needs { std.sys.Fs } {
+    if state.snapshots.is_empty() {
+        return ToolResult { ok: false, output: "No file edits to undo in this session." }
+    }
+    let last_idx = state.snapshots.len() - 1
+    let snap = state.snapshots[last_idx].clone()
+    let next_snaps: Vec<FileSnapshot> = []
+    for i in 0..last_idx {
+        next_snaps.push(state.snapshots[i].clone())
+    }
+    state.snapshots = move next_snaps
+
+    if !snap.existed {
+        let _rm = try { std.sys.Fs.remove(snap.path)? } catch {
+            std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to remove newly created file: ${snap.path}" },
+        }
+        return ToolResult { ok: true, output: "Undid creation of ${snap.path} (file removed)." }
+    }
+    let current = try { std.sys.Fs.read_text(snap.path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    try { std.sys.write_text(snap.path, snap.prev_content)? } catch {
+        std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to restore ${snap.path}" },
+    }
+    let diff_str = if print_mode { "" } else { format_colored_diff(snap.path, current, snap.prev_content) }
+    ToolResult { ok: true, output: "Restored ${snap.path} to previous state (${snap.prev_content.len()} bytes).", diff_preview: diff_str }
 }
 
 pub struct ToolResult {
@@ -46,6 +97,12 @@ pub fn core_tool_names() -> Vec<str> {
         "skill",
         "runpod",
         "custom_command",
+        "apply_patch",
+        "code_outline",
+        "repo_map",
+        "web_fetch",
+        "undo_last_edit",
+        "find_symbol",
     ]
 }
 
@@ -54,16 +111,6 @@ pub fn json_quote(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len() + 2)
     std.json.push_str(mut b, s)
     b.to_str() catch { std.Malformed { .. } => "\"\"" }
-}
-
-priv fn build_tool_schema_entry(name: str, desc: str, props_json: str, req_json: str, for_anthropic: bool) -> str {
-    let qname = json_quote(name)
-    let qdesc = json_quote(desc)
-    if for_anthropic {
-        "{\"name\":$qname,\"description\":$qdesc,\"input_schema\":{\"type\":\"object\",\"properties\":$props_json,\"required\":$req_json}}"
-    } else {
-        "{\"type\":\"function\",\"function\":{\"name\":$qname,\"description\":$qdesc,\"parameters\":{\"type\":\"object\",\"properties\":$props_json,\"required\":$req_json}}}"
-    }
 }
 
 /// Build the JSON array of core tool schemas in either OpenAI or Anthropic format.
@@ -193,10 +240,171 @@ priv fn should_skip_dir(name: str) -> bool {
         || is_secret_dir_name(name)
 }
 
+/// Return true if a tool is read-only and safe to execute in parallel batches.
+pub fn is_readonly_parallel_tool(name: str) -> bool {
+    name == "read_file"
+        || name == "read_many_files"
+        || name == "list_directory"
+        || name == "glob_files"
+        || name == "grep_search"
+        || name == "search_files"
+        || name == "git_status"
+        || name == "git_diff"
+        || name == "git_log"
+        || name == "todo_read"
+        || name == "code_outline"
+        || name == "repo_map"
+        || name == "find_symbol"
+}
+
+/// Extract structural symbol lines (functions, types, classes, exports) with 1-based line numbers.
+pub fn extract_code_outline_lines(text: str, max_symbols: u64) -> Vec<str> {
+    let cap = if max_symbols == 0 { 80 } else { max_symbols }
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if out.len() >= cap { break }
+        let raw = lines[i]
+        let t = raw.trim()
+        if t.is_empty() || t.starts_with("//") || t.starts_with("#") || t.starts_with("*") {
+            continue
+        }
+        let is_sym = t.starts_with("pub fn ")
+            || t.starts_with("priv fn ")
+            || t.starts_with("fn ")
+            || t.starts_with("pub async fn ")
+            || t.starts_with("async fn ")
+            || t.starts_with("pub struct ")
+            || t.starts_with("priv struct ")
+            || t.starts_with("struct ")
+            || t.starts_with("pub enum ")
+            || t.starts_with("priv enum ")
+            || t.starts_with("enum ")
+            || t.starts_with("pub trait ")
+            || t.starts_with("trait ")
+            || t.starts_with("pub service ")
+            || t.starts_with("service ")
+            || t.starts_with("def ")
+            || t.starts_with("async def ")
+            || t.starts_with("class ")
+            || t.starts_with("func ")
+            || t.starts_with("type ")
+            || t.starts_with("interface ")
+            || t.starts_with("export function ")
+            || t.starts_with("export async function ")
+            || t.starts_with("export class ")
+            || t.starts_with("export interface ")
+            || t.starts_with("export type ")
+            || t.starts_with("export const ")
+            || t.starts_with("function ")
+        if is_sym {
+            let trimmed_sig = if t.len() > 110 {
+                let cut = t.floor_char_boundary(110)
+                "${t[0..cut]}..."
+            } else {
+                t.clone()
+            }
+            out.push("L${i + 1}: $trimmed_sig")
+        }
+    }
+    out
+}
+
+/// Strip HTML tags and collapse whitespace into clean readable text for web_fetch.
+pub fn strip_html_to_text(html: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(html.len())
+    let i: u64 = 0
+    let in_tag = false
+    let skip_block = false
+    let pending_space = false
+    while i < html.len() {
+        let c = html.byte(i)
+        if !in_tag && c == '<' {
+            let end_i = if i + 10 < html.len() { i + 10 } else { html.len() }
+            let low = to_ascii_lower(html[i..end_i].clone())
+            if low.starts_with("<script") || low.starts_with("<style") {
+                skip_block = true
+            } else if low.starts_with("</script") || low.starts_with("</style") {
+                skip_block = false
+            }
+            in_tag = true
+            if out.len() > 0 { pending_space = true }
+            i += 1
+            continue
+        }
+        if in_tag {
+            if c == '>' { in_tag = false }
+            i += 1
+            continue
+        }
+        if skip_block {
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if out.len() > 0 { pending_space = true }
+        } else {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => html.clone() }
+    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+}
+
+/// Validate a web_fetch URL: allow only http:// or https:// and block obvious SSRF targets.
+pub fn validate_web_fetch_url(url: str) -> Option<str> {
+    let u = url.trim()
+    if u.is_empty() { return .Some("Missing required parameter: url") }
+    if !u.starts_with("https://") && !u.starts_with("http://") {
+        return .Some("web_fetch only supports http:// and https:// URLs")
+    }
+    let low = to_ascii_lower(u)
+    if low.starts_with("http://169.254.") || low.starts_with("https://169.254.")
+        || low.starts_with("http://metadata.google.internal")
+        || low.starts_with("http://[::1]")
+    {
+        return .Some("web_fetch blocked metadata/link-local address")
+    }
+    .None
+}
+
+/// Bound tool output to a head+tail window so huge outputs never blow LLM context.
+pub fn cap_tool_output(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0 || text.len() <= max_bytes {
+        return text.clone()
+    }
+    let head_len = (max_bytes * 65) / 100
+    let tail_len = max_bytes - head_len
+    let head_cut = text.floor_char_boundary(head_len)
+    let tail_start = text.len() - tail_len
+    let tail_cut = text.floor_char_boundary(tail_start)
+    let omitted = if tail_cut > head_cut { tail_cut - head_cut } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(max_bytes + 96)
+    out.push_str(text[0..head_cut])
+    out.push_str("\n\n... [truncated $omitted bytes for context budget] ...\n\n")
+    out.push_str(text[tail_cut..])
+    out.to_str() catch { std.Malformed { .. } => text[0..head_cut].clone() }
+}
+
+priv fn path_leaf_name(rel: str) -> str {
+    let i: u64 = rel.len()
+    while i > 0 {
+        i -= 1
+        if rel.byte(i) == '/' {
+            return rel[i + 1..].clone()
+        }
+    }
+    rel.clone()
+}
+
 priv fn walk_files_safe(search_dir: str, max_depth: u64, home_dir: Option<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
     // Canonicalize the root once instead of resolving every visited file. A secret
-    // directory in the root prefix (or via symlink) hides the whole walk just as the
-    // former per-file check did.
+    // directory in the root prefix (or via symlink) hides the whole walk.
     if path_has_secret_dir(search_dir) {
         return
     }
@@ -204,26 +412,27 @@ priv fn walk_files_safe(search_dir: str, max_depth: u64, home_dir: Option<str>, 
     if !canonical.is_empty() && path_has_secret_dir(canonical) {
         return
     }
-    walk_files_rec(search_dir, "", 0, max_depth, mut out)
-}
-
-priv fn walk_files_rec(base: str, rel_prefix: str, depth: u64, max_depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
-    if depth > max_depth { return }
-    let entries = try { std.sys.Fs.list(base)? } catch {
-        std.sys.IoError { .. } => return,
+    // Use Anomaly's pkg/walk for fast, .gitignore-aware traversal.
+    let opts = walk.Options {
+        roots: [search_dir.clone()],
+        hidden: false,
+        no_ignore: false,
+        gitignore: walk.GitIgnorePolicy.RepoOnly,
+        max_depth: max_depth,
+        excludes: [],
+        enter_git: false,
+        sorted: false,
     }
-    for e in entries {
-        if e.kind is .Dir {
-            if should_skip_dir(e.name) { continue }
-            let next_rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
-            let next_abs = std.path.join(base, e.name)
-            walk_files_rec(next_abs, next_rel, depth + 1, max_depth, mut out)
-        } else if e.kind is .File {
-            let rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
-            let sec = check_secret_read_path(rel, "")
-            if !sec.allowed { continue }
-            out.push(move rel)
-        }
+    let w = walk.Walk.new(opts)
+    loop {
+        let next = w.next()
+        let .Some(e) = next else { break }
+        if !(e.kind is .File) { continue }
+        let rel = if !e.rel.is_empty() { e.rel } else { e.name }
+        if path_has_secret_dir(rel) { continue }
+        let sec = check_secret_read_path(rel, "")
+        if !sec.allowed { continue }
+        out.push(move rel)
     }
 }
 
@@ -463,14 +672,14 @@ pub fn execute_tool(
             return ToolResult { ok: false, output: "User declined write_file $path" }
         }
         let target = expand_home(path, home)
-        // Print mode never renders diff previews; avoid reading the old file just to discard them.
-        let prev = if cfg.print_mode {
-            ""
-        } else {
+        let existed = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
+        let prev = if existed && !cfg.print_mode {
             try { std.sys.Fs.read_text(target)? } catch {
                 std.sys.IoError { .. } => "",
                 std.Malformed { .. } => "",
             }
+        } else {
+            ""
         }
         let parent_dir = try { std.path.parent(target)? } catch { NotFound { .. } => "" }
         if !parent_dir.is_empty() && parent_dir != "." {
@@ -478,6 +687,9 @@ pub fn execute_tool(
         }
         try { std.sys.write_text(target, content)? } catch {
             std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write file: $path" },
+        }
+        if !cfg.print_mode {
+            record_file_snapshot(mut state, target.clone(), existed, prev.clone())
         }
         let diff_str = if cfg.print_mode { "" } else { format_colored_diff(path, prev, content) }
         return ToolResult { ok: true, output: "Wrote ${content.len()} bytes to $path", diff_preview: diff_str }
@@ -505,8 +717,15 @@ pub fn execute_tool(
             std.Malformed { .. } => return ToolResult { ok: false, output: "File is not valid UTF-8: $path" },
         }
         let hits = count_occurrences(text, old_str)
+        let use_fuzzy_edit = false
         if hits == 0 {
-            return ToolResult { ok: false, output: "old_string not found in $path" }
+            // Fall back to Anomaly's pkg/diff tiered edit matcher (Unicode / trailing whitespace).
+            let ms = diff.edit_matches(text, old_str)
+            hits = ms.spans.len()
+            if hits == 0 {
+                return ToolResult { ok: false, output: "old_string not found in $path" }
+            }
+            use_fuzzy_edit = true
         }
         if hits > 1 && !replace_all {
             return ToolResult { ok: false, output: "old_string matched $hits times in $path (pass replace_all: true or provide more context)" }
@@ -514,10 +733,18 @@ pub fn execute_tool(
         if !confirm_safe_action("replace_in_file $path ($hits match(es))", cfg) {
             return ToolResult { ok: false, output: "User declined replace_in_file $path" }
         }
-        let updated = if replace_all { text.replace(old_str, new_str) } else { replace_first(text, old_str, new_str) }
+        let updated = if use_fuzzy_edit {
+            let applied_bytes = diff.edit_apply(text, old_str, new_str, replace_all)
+            applied_bytes.to_str() catch { std.Malformed { .. } => text.clone() }
+        } else if replace_all {
+            text.replace(old_str, new_str)
+        } else {
+            replace_first(text, old_str, new_str)
+        }
         try { std.sys.write_text(target, updated)? } catch {
             std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write file: $path" },
         }
+        record_file_snapshot(mut state, target.clone(), true, text.clone())
         let diff_str = if cfg.print_mode { "" } else { format_colored_diff(path, text, updated) }
         return ToolResult { ok: true, output: "Replaced $hits occurrence(s) in $path", diff_preview: diff_str }
     }
@@ -552,10 +779,18 @@ pub fn execute_tool(
                 std.json.Bad { .. } => return ToolResult { ok: false, output: "Edit #$idx missing new_string; no changes written" },
             }
             let hits = count_occurrences(working, old_s)
-            if hits != 1 {
+            if hits == 1 {
+                working = replace_first(working, old_s, new_s)
+            } else if hits == 0 {
+                let ms = diff.edit_matches(working, old_s)
+                if ms.spans.len() != 1 {
+                    return ToolResult { ok: false, output: "Edit #$idx matched ${ms.spans.len()} times (must be unique); no changes written" }
+                }
+                let applied_bytes = diff.edit_apply(working, old_s, new_s, false)
+                working = applied_bytes.to_str() catch { std.Malformed { .. } => working }
+            } else {
                 return ToolResult { ok: false, output: "Edit #$idx matched $hits times (must be unique); no changes written" }
             }
-            working = replace_first(working, old_s, new_s)
             applied += 1
             continue(idx + 1)
         }
@@ -565,6 +800,7 @@ pub fn execute_tool(
         try { std.sys.write_text(target, working)? } catch {
             std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write file: $path" },
         }
+        record_file_snapshot(mut state, target.clone(), true, orig.clone())
         let diff_str = if cfg.print_mode { "" } else { format_colored_diff(path, orig, working) }
         return ToolResult { ok: true, output: "Applied $applied atomic edit(s) to $path", diff_preview: diff_str }
     }
@@ -648,10 +884,7 @@ pub fn execute_tool(
             for rel in files_lit {
                 if mode == "content" && out_lit.len() >= 200 { break }
                 if !file_pat.is_empty() {
-                    let leaf = try {
-                        let slash = rel.find("/")?
-                        rel[slash + 1..].clone()
-                    } catch { NotFound { .. } => rel.clone() }
+                    let leaf = path_leaf_name(rel)
                     if !glob_match(file_pat, rel) && !glob_match(file_pat, leaf) { continue }
                 }
                 let full = std.path.join(search_dir, rel)
@@ -744,10 +977,7 @@ pub fn execute_tool(
                 break
             }
             if !file_pat.is_empty() {
-                let leaf = try {
-                    let slash = rel.find("/")?
-                    rel[slash + 1..].clone()
-                } catch { NotFound { .. } => rel.clone() }
+                let leaf = path_leaf_name(rel)
                 if !glob_match(file_pat, rel) && !glob_match(file_pat, leaf) {
                     continue
                 }
@@ -757,13 +987,6 @@ pub fn execute_tool(
                 std.sys.IoError { .. } => continue,
                 std.Malformed { .. } => continue,
             }
-            if literal_pattern && mode == "files_only" {
-                if text.contains(pattern) {
-                    total_hits += 1
-                    out_lines.push(rel.clone())
-                }
-                continue
-            }
             let lines = text.lines()
             let file_hits: u64 = 0
             for idx in 0..lines.len() {
@@ -771,11 +994,7 @@ pub fn execute_tool(
                     break
                 }
                 let line = lines[idx]
-                let matched = if literal_pattern {
-                    line.contains(pattern)
-                } else {
-                    re.is_match_bytes_at_scratch(line, 0, mut re_scratch)
-                }
+                let matched = re.is_match_bytes_at_scratch(line, 0, mut re_scratch)
                 if matched {
                     file_hits += 1
                     total_hits += 1
@@ -939,6 +1158,169 @@ pub fn execute_tool(
     if name == "custom_command" {
         let cwd = std.sys.Env.var("PWD") ?? "."
         return run_custom_command_tool(args_json, cwd)
+    }
+
+    if name == "apply_patch" {
+        let path = try { cur.field("file_path")?.as_str()? } catch {
+            std.json.Bad { .. } => return ToolResult { ok: false, output: "Missing required parameter: file_path" },
+        }
+        let patch = try { cur.field("patch")?.as_str()? } catch {
+            std.json.Bad { .. } => return ToolResult { ok: false, output: "Missing required parameter: patch" },
+        }
+        let home = std.sys.Env.var("HOME")
+        let verdict = check_write_path_canonical(path, cfg.safe_mode, home)
+        if !verdict.allowed {
+            return ToolResult { ok: false, output: verdict.reason }
+        }
+        let target = expand_home(path, home)
+        let orig = try { std.sys.Fs.read_text(target)? } catch {
+            std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to read file: $path" },
+            std.Malformed { .. } => return ToolResult { ok: false, output: "File is not valid UTF-8: $path" },
+        }
+        let applied_opt: Option<str> = try {
+            let patched_bytes = diff.apply_unified(orig, patch)?
+            .Some(patched_bytes.to_str() catch { std.Malformed { .. } => return ToolResult { ok: false, output: "Patched result is not valid UTF-8" } })
+        } catch {
+            _ => .None,
+        }
+        let .Some(updated) = applied_opt else {
+            return ToolResult { ok: false, output: "Patch failed to apply cleanly to $path (check hunk line numbers and context)" }
+        }
+        if !confirm_safe_action("apply_patch $path", cfg) {
+            return ToolResult { ok: false, output: "User declined apply_patch $path" }
+        }
+        try { std.sys.write_text(target, updated)? } catch {
+            std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to write patched file: $path" },
+        }
+        record_file_snapshot(mut state, target.clone(), true, orig.clone())
+        let diff_str = if cfg.print_mode { "" } else { format_colored_diff(path, orig, updated) }
+        return ToolResult { ok: true, output: "Applied unified patch to $path", diff_preview: diff_str }
+    }
+
+    if name == "code_outline" {
+        let path = try { cur.field("file_path")?.as_str()? } catch {
+            std.json.Bad { .. } => return ToolResult { ok: false, output: "Missing required parameter: file_path" },
+        }
+        let max_syms = cur.u64_or("max_symbols", 80) catch { std.json.Bad { .. } => 80 }
+        let home = std.sys.Env.var("HOME")
+        let (canonical, sec) = check_secret_read_canonical(path, home)
+        if !sec.allowed {
+            let conf = confirm_protected_read(canonical, sec.reason, cfg)
+            if !conf.allowed {
+                return ToolResult { ok: false, output: conf.reason }
+            }
+        }
+        let target = expand_home(path, home)
+        let text = try { std.sys.Fs.read_text(target)? } catch {
+            std.sys.IoError { .. } => return ToolResult { ok: false, output: "Failed to read file: $path" },
+            std.Malformed { .. } => return ToolResult { ok: false, output: "File is not valid UTF-8: $path" },
+        }
+        let syms = extract_code_outline_lines(text, max_syms)
+        if syms.is_empty() {
+            return ToolResult { ok: true, output: "(no top-level symbols found in $path)" }
+        }
+        return ToolResult { ok: true, output: "$path (${syms.len()} symbols):\n${std.text.join(syms, "\n")}" }
+    }
+
+    if name == "repo_map" {
+        let dir = cur.str_or("directory_path", ".") catch { std.json.Bad { .. } => "." }
+        let max_files = cur.u64_or("max_files", 40) catch { std.json.Bad { .. } => 40 }
+        let max_per = cur.u64_or("max_symbols_per_file", 12) catch { std.json.Bad { .. } => 12 }
+        let home = std.sys.Env.var("HOME")
+        let search_dir = expand_home(dir, home)
+        let files: Vec<str> = []
+        walk_files_safe(search_dir, 8, home, mut files)
+        files.sort()
+        let out_lines: Vec<str> = []
+        let shown_files: u64 = 0
+        for rel in files {
+            if shown_files >= max_files { break }
+            let is_code = rel.ends_with(".blood") || rel.ends_with(".rs") || rel.ends_with(".py")
+                || rel.ends_with(".ts") || rel.ends_with(".tsx") || rel.ends_with(".js")
+                || rel.ends_with(".go") || rel.ends_with(".c") || rel.ends_with(".h")
+            if !is_code { continue }
+            let full = std.path.join(search_dir, rel)
+            let text = try { std.sys.Fs.read_text(full)? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let syms = extract_code_outline_lines(text, max_per)
+            if syms.is_empty() { continue }
+            shown_files += 1
+            out_lines.push("## $rel")
+            for s in syms {
+                out_lines.push("  $s")
+            }
+        }
+        if out_lines.is_empty() {
+            return ToolResult { ok: true, output: "(no code symbols indexed under $dir)" }
+        }
+        return ToolResult { ok: true, output: cap_tool_output(std.text.join(out_lines, "\n"), 18000) }
+    }
+
+    if name == "web_fetch" {
+        let url = try { cur.field("url")?.as_str()? } catch {
+            std.json.Bad { .. } => return ToolResult { ok: false, output: "Missing required parameter: url" },
+        }
+        if validate_web_fetch_url(url) is .Some(err) {
+            return ToolResult { ok: false, output: err }
+        }
+        let max_bytes = cur.u64_or("max_bytes", 16384) catch { std.json.Bad { .. } => 16384 }
+        let raw_mode = cur.bool_or("raw", false) catch { std.json.Bad { .. } => false }
+        let cap = if max_bytes == 0 || max_bytes > 65536 { 16384 } else { max_bytes }
+        let res = run_cmd_capture("curl", ["-fsSL", "--max-time", "15", "-A", "RadSim-Blood/0.2", url.trim().clone()], "", 20)
+        if !res.ok {
+            return ToolResult { ok: false, output: "web_fetch failed: ${res.output}" }
+        }
+        let body = if raw_mode || !res.output.contains("<") {
+            res.output
+        } else {
+            strip_html_to_text(res.output)
+        }
+        return ToolResult { ok: true, output: cap_tool_output(body, cap) }
+    }
+
+    if name == "undo_last_edit" {
+        return undo_last_file_edit(mut state, cfg.print_mode)
+    }
+
+    if name == "find_symbol" {
+        let sym = try { cur.field("name")?.as_str()? } catch {
+            std.json.Bad { .. } => return ToolResult { ok: false, output: "Missing required parameter: name" },
+        }
+        let needle = sym.trim()
+        if needle.is_empty() {
+            return ToolResult { ok: false, output: "Missing required parameter: name" }
+        }
+        let dir = cur.str_or("directory_path", ".") catch { std.json.Bad { .. } => "." }
+        let max_res = cur.u64_or("max_results", 30) catch { std.json.Bad { .. } => 30 }
+        let cap = if max_res == 0 { 30 } else { max_res }
+        let home = std.sys.Env.var("HOME")
+        let search_dir = expand_home(dir, home)
+        let files: Vec<str> = []
+        walk_files_safe(search_dir, 10, home, mut files)
+        files.sort()
+        let hits: Vec<str> = []
+        for rel in files {
+            if hits.len() >= cap { break }
+            let full = std.path.join(search_dir, rel)
+            let text = try { std.sys.Fs.read_text(full)? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            if !text.contains(needle) { continue }
+            let outlines = extract_code_outline_lines(text, 200)
+            for ol in outlines {
+                if hits.len() >= cap { break }
+                if ol.contains(needle) {
+                    hits.push("$rel $ol")
+                }
+            }
+        }
+        if hits.is_empty() {
+            return ToolResult { ok: true, output: "(no symbol definition found for '$needle')" }
+        }
+        return ToolResult { ok: true, output: std.text.join(hits, "\n") }
     }
 
     ToolResult { ok: false, output: "Unknown tool: $name" }

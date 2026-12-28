@@ -83,7 +83,8 @@ pub fn decode_openrouter_models_json(raw: str) -> Vec<ModelEntry> {
     if raw.trim().is_empty() { return models }
     let cur = std.json.Cursor.new(raw)
     let arr_opt = cur.opt_field("models") catch { std.json.Bad { .. } => .None }
-    if arr_opt is .Some(arr) {
+    if arr_opt is .Some(arr_v) {
+        let arr = arr_v
         loop {
             let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
             let .Some(elem) = elem_opt else { break }
@@ -196,64 +197,29 @@ priv struct ScoredModel {
     pub score: u64
 }
 
-/// Fuzzy score a model against a query: substring hits rank above ordered
-/// subsequence matches (so "glm53f" finds z-ai/glm-5.3-flash), with bonuses
-/// for id matches and prefix hits. Returns 0 when nothing matches.
+/// Fuzzy score a model against a query using Anomaly's pkg/fuzzy Matcher
+/// with exact/prefix boosts for model IDs. Returns 0 when nothing matches.
 pub fn fuzzy_model_score(id: str, label: str, query: str) -> u64 {
-    let q = to_ascii_lower(query.trim())
+    let q = query.trim()
     if q.is_empty() { return 1 }
     let lid = to_ascii_lower(id.trim())
-    let llabel = to_ascii_lower(label.trim())
-    let hay = lid.clone()
-    hay.push(" ")
-    hay.push(llabel)
-    let qlen = q.len()
-    let base: u64 = 0
-    let id_pos = try { lid.find(q)? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
-    let hy_pos = try { hay.find(q)? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
-    if id_pos != 0xFFFF_FFFFu64 {
-        base = 1000
-        if id_pos == 0 { base += 300 }
-        if lid.len() <= qlen + 8 { base += 120 }
-        if lid.len() > qlen {
-            let excess = lid.len() - qlen
-            if excess < 80 { base += 80 - excess }
-        }
-        return base
+    let lq = to_ascii_lower(q)
+    if lid == lq { return 5000 }
+    if lid.starts_with(lq) { return 3000 }
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let id_b: [u8] = id
+    let q_b: [u8] = q
+    if m.score_only(q_b, id_b) is .Some(s) {
+        let base: u64 = if s > 0 { s.to_u64() } else { 1 }
+        return 1000 + base
     }
-    if hy_pos != 0xFFFF_FFFFu64 {
-        base = 900
-        if hay.len() <= qlen + 12 { base += 100 }
-        return base
+    let hay = "$id $label"
+    let hay_b: [u8] = hay
+    if m.score_only(q_b, hay_b) is .Some(s) {
+        let base: u64 = if s > 0 { s.to_u64() } else { 1 }
+        return 300 + base
     }
-    // Ordered subsequence fallback across id then label.
-    let qi: u64 = 0
-    let hi: u64 = 0
-    let gaps: u64 = 0
-    let last: u64 = 0
-    let matched_first: u64 = 0xFFFF_FFFFu64
-    while qi < qlen && hi < hay.len() {
-        let qb = q.byte(qi)
-        let hb = hay.byte(hi)
-        if qb == ' ' {
-            qi += 1
-            continue
-        }
-        if qb == hb {
-            if matched_first == 0xFFFF_FFFFu64 && hi < lid.len() {
-                matched_first = hi
-            }
-            if qi > 0 && hi > last + 1 { gaps += hi - last - 1 }
-            last = hi
-            qi += 1
-        }
-        hi += 1
-    }
-    if qi < qlen { return 0 }
-    let score: u64 = 300
-    if gaps < 20 { score += (20 - gaps) * 6 } else { score += 1 }
-    if matched_first != 0xFFFF_FFFFu64 && matched_first == 0 { score += 80 }
-    score
+    0
 }
 
 pub fn filter_openrouter_models(models: [ModelEntry], query: str) -> Vec<ModelEntry> {
@@ -293,9 +259,6 @@ pub fn find_openrouter_model(models: [ModelEntry], query: str) -> Option<ModelEn
         }
     }
     let matches = filter_openrouter_models(models, query)
-    if matches.len() == 1 {
-        return .Some(matches[0].clone())
-    }
     if !matches.is_empty() {
         return .Some(matches[0].clone())
     }
