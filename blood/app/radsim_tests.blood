@@ -945,7 +945,7 @@ test "automatic BBB recall renders untrusted records and distinguishes failures"
         output: "{\"hits\":[{\"record\":{\"content\":${json_quote(long)}}}]}",
     })
     assert bounded.len() <= 8192
-    assert RADSIM_BASE_SYSTEM_PROMPT.contains("Always check BBB before answering every user request")
+    assert RADSIM_BASE_SYSTEM_PROMPT.contains("Blood Brain Barrier (BBB) auto-recalls relevant memories each turn")
 }
 
 // ── Custom slash commands & core command helpers ────────────────────────────
@@ -1197,17 +1197,20 @@ test "slash help lists core commands, custom commands, and tool schema" {
     }
 }
 
-test "core tool schema includes custom_command and core tool count is 22" {
+test "core tool schema includes custom_command and core tool count is 28" {
     let names = core_tool_names()
-    assert names.len() == 22
+    assert names.len() == 28
     assert names.contains("custom_command")
     assert names.contains("skill") && names.contains("runpod")
+    assert names.contains("apply_patch") && names.contains("code_outline")
+    assert names.contains("repo_map") && names.contains("web_fetch")
+    assert names.contains("undo_last_edit") && names.contains("find_symbol")
     let oai = build_tools_json(false)
     let ant = build_tools_json(true)
-    assert oai.contains("\"custom_command\"")
+    assert oai.contains("\"custom_command\"") && oai.contains("\"apply_patch\"") && oai.contains("\"repo_map\"") && oai.contains("\"web_fetch\"") && oai.contains("\"undo_last_edit\"") && oai.contains("\"find_symbol\"")
     assert oai.contains("{{args}}")
     assert oai.contains("$$ARGUMENTS")
-    assert ant.contains("\"custom_command\"")
+    assert ant.contains("\"custom_command\"") && ant.contains("\"apply_patch\"") && ant.contains("\"code_outline\"") && ant.contains("\"web_fetch\"") && ant.contains("\"undo_last_edit\"") && ant.contains("\"find_symbol\"")
 }
 
 test "config settings resolve teach mode, auto confirm, and max turns" {
@@ -1531,20 +1534,24 @@ test "runpod models argv, parsing, and settings wiring preserve existing fields"
 
 // ── Tools schema test ───────────────────────────────────────────────────────
 
-test "core tool schema exposes 22 tools including skill, runpod, and custom_command" {
+test "core tool schema exposes 28 tools including skill, runpod, custom_command, and new native tools" {
     let names = core_tool_names()
-    assert names.len() == 22
+    assert names.len() == 28
     assert names.contains("skill")
     assert names.contains("runpod")
     assert names.contains("custom_command")
+    assert names.contains("apply_patch")
+    assert names.contains("code_outline")
+    assert names.contains("repo_map")
+    assert names.contains("web_fetch")
+    assert names.contains("undo_last_edit")
+    assert names.contains("find_symbol")
     let oai = build_tools_json(false)
     let ant = build_tools_json(true)
-    assert oai.contains("\"skill\"")
-    assert oai.contains("\"runpod\"")
-    assert oai.contains("\"custom_command\"")
-    assert ant.contains("\"skill\"")
-    assert ant.contains("\"runpod\"")
-    assert ant.contains("\"custom_command\"")
+    assert oai.contains("\"skill\"") && oai.contains("\"runpod\"") && oai.contains("\"custom_command\"")
+    assert oai.contains("\"apply_patch\"") && oai.contains("\"code_outline\"") && oai.contains("\"repo_map\"") && oai.contains("\"web_fetch\"") && oai.contains("\"undo_last_edit\"") && oai.contains("\"find_symbol\"")
+    assert ant.contains("\"skill\"") && ant.contains("\"runpod\"") && ant.contains("\"custom_command\"")
+    assert ant.contains("\"apply_patch\"") && ant.contains("\"code_outline\"") && ant.contains("\"repo_map\"") && ant.contains("\"web_fetch\"") && ant.contains("\"undo_last_edit\"") && ant.contains("\"find_symbol\"")
 }
 
 // ── OpenRouter live catalog + model persistence tests ───────────────────────
@@ -1831,6 +1838,7 @@ test "boot bleed drops late frames but never the cover frame" {
     assert bleed_next_frame(330_000_000, 4) == 10
     assert bleed_next_frame(3_000_000_000, 4) == 43
     assert bleed_next_frame(1_650_000_000, 43) == 50
+    assert bleed_sound_enabled("on") && !bleed_sound_enabled("off") && !bleed_sound_enabled("false")
     let first = bleed_frame_seq("/x/000.png", 0, .None, 120, 40)
     assert first.contains("t=f") && first.contains("c=120,r=40") && first.contains("L3gvMDAwLnBuZw==")
     assert !first.contains("a=d")
@@ -1842,7 +1850,7 @@ test "boot bleed drops late frames but never the cover frame" {
 test "terminal chrome sequences cover title, progress, cursor, links, clipboard, notify" {
     assert osc_title("RADSIM") == "\x1b]0;RADSIM\x07"
     let t_esc = osc_title("a\x1b[31m\nb")
-    assert !t_esc.contains("\x1b[31m") && t_esc.contains("a[31m b")
+    assert !t_esc.contains("\x1b[31m") && !t_esc.contains("[31m") && t_esc.contains("a b")
     assert osc_progress_indeterminate() == "\x1b]9;4;3\x07"
     assert osc_progress_percent(42) == "\x1b]9;4;1;42\x07"
     assert osc_progress_percent(250) == "\x1b]9;4;1;100\x07"
@@ -1867,7 +1875,7 @@ test "terminal chrome sequences cover title, progress, cursor, links, clipboard,
 
     assert chrome_title_text("openrouter", "glm", "thinking") == "RADSIM BLOOD · thinking · openrouter/glm"
     assert chrome_title_text("", "", "") == "RADSIM BLOOD"
-    assert sanitize_chrome_text("  hello\nworld\x1b[31m  ") == "hello world[31m"
+    assert sanitize_chrome_text("  hello\nworld\x1b[31m  ") == "hello world"
 }
 
 // ── Performance fast-path correctness tests ─────────────────────────────────
@@ -1918,5 +1926,275 @@ test "SSE canonical fast path and auto-memory store probe" {
         assert !bbb_store_has_data(empty)
         std.sys.write_text(std.path.join(empty, "CURRENT"), "1\n")?
         assert bbb_store_has_data(empty)
+    }
+}
+
+// ── Blood 0.0.25 Open-Weights, Context, Pop Bar & Anomaly Library Tests ─────
+
+test "open-weights think tag stripping, tool-call recovery, and argument repair" {
+    let cleaned = strip_think_tags("<think>internal reasoning</think>\nFinal answer.")
+    assert cleaned == "Final answer."
+    let unclosed = strip_think_tags("Prefix<thinking>cut off")
+    assert unclosed == "Prefix"
+
+    assert normalize_tool_arguments("") == "{}"
+    assert normalize_tool_arguments("```json\n{\"path\":\"a.txt\"}\n```") == "{\"path\":\"a.txt\"}"
+    assert normalize_tool_arguments("\"{\\\"path\\\":\\\"b.txt\\\"}\"") == "{\"path\":\"b.txt\"}"
+    assert normalize_tool_arguments("{\"path\":\"c.txt\"") == "{\"path\":\"c.txt\"}"
+
+    let recovered: Vec<ToolCall> = []
+    let rem = extract_inline_tool_calls("Checking now.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"file_path\":\"a.blood\"}}</tool_call>", mut recovered)
+    assert recovered.len() == 1
+    assert recovered[0].name == "read_file"
+    assert recovered[0].arguments.contains("a.blood")
+    assert rem.trim() == "Checking now."
+
+    // Streaming OpenAI request includes stream_options.include_usage
+    let req = build_openai_request_json("deepseek-v4", "sys", [], "[]", true)
+    assert req.contains("\"stream_options\":{\"include_usage\":true}")
+}
+
+test "pop task bar layout, clickable reasoning pill, SGR mouse, and syntax highlighting" {
+    let todos: Vec<TodoItem> = [
+        TodoItem { id: 1, description: "Upgrade Blood", status: "completed" },
+        TodoItem { id: 2, description: "Optimize tools", status: "in_progress" },
+    ]
+    let on_bar = render_pop_task_bar("deepseek/deepseek-v4.1-flash", 16000, 128000, todos, true, 120)
+    assert on_bar.rendered.contains("RADSIM")
+    assert on_bar.rendered.contains("THINK ON")
+    assert on_bar.rendered.contains("tasks 1/2")
+    assert on_bar.pill_end_col > on_bar.pill_start_col
+
+    let off_bar = render_pop_task_bar("deepseek/deepseek-v4.1-flash", 16000, 128000, todos, false, 120)
+    assert off_bar.rendered.contains("THINK OFF")
+
+    let ev_opt = parse_sgr_mouse_body("<0;72;24M")
+    assert ev_opt is .Some(ev) && ev.pressed && ev.button == 0 && ev.col == 72 && ev.row == 24
+    let rel_opt = parse_sgr_mouse_body("<0;72;24m")
+    assert rel_opt is .Some(rel) && !rel.pressed
+
+    let hi = highlight_code_ansi("rust", "pub fn main() { let x = 42; }")
+    assert hi.contains("\x1b[38;2;") && hi.contains("main")
+    assert strip_ansi_text("\x1b[31merr\x1b[0m") == "err"
+}
+
+test "tool output capping and context compaction preserve recent messages" {
+    let big = ""
+    for i in 0..500 { big.push("0123456789") }
+    let capped = cap_tool_output(big, 1000)
+    assert capped.len() < 1200 && capped.contains("truncated")
+
+    let cfg = Config { provider: .OpenRouter, model: "mock", api_key: "", base_url: "http://127.0.0.1:1/v1" }
+    let sess = AgentSession { cfg: cfg, cwd: ".", session_id: "s1", system_prompt: "sys" }
+    for i in 0..10 {
+        sess.messages.push(ChatMessage { role: "tool", content: big.clone(), tool_call_id: "c$i" })
+    }
+    let compacted = compact_messages_if_needed(mut sess, true)
+    assert compacted == 4
+    assert sess.messages[0].content.contains("compacted tool output")
+    assert !sess.messages[9].content.contains("compacted tool output")
+}
+
+// ── New Native Tools & Reliability Regression Tests ─────────────────────────
+
+test "apply_patch applies unified diffs cleanly and rejects bad hunks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_patch_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = std.path.join(tmp.path(), "demo.txt")
+        let orig = "line1\nline2\nline3\n"
+        let want = "line1\nline2-patched\nline3\n"
+        std.sys.write_text(f, orig)?
+        let patch_bytes = diff.format_unified(orig, want, "a/demo.txt", "b/demo.txt", 1)
+        let patch_str = std.text.from_utf8_lossy(patch_bytes)
+        let cfg = Config { provider: .OpenRouter, model: "mock", api_key: "", base_url: "http://127.0.0.1:1/v1", print_mode: true }
+        let state = ToolState {}
+        let res = execute_tool("apply_patch", "{\"file_path\":${json_quote(f)},\"patch\":${json_quote(patch_str)}}", cfg, mut state)
+        assert res.ok
+        let after = std.sys.Fs.read_text(f)?
+        assert after == want
+        let bad = execute_tool("apply_patch", "{\"file_path\":${json_quote(f)},\"patch\":\"@@ -1,1 +1,1 @@\\n-nope\\n+yes\\n\"}", cfg, mut state)
+        assert !bad.ok
+    }
+}
+
+test "code_outline extracts Blood, Python, and TypeScript symbols with line numbers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_outline_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = std.path.join(tmp.path(), "sample.blood")
+        std.sys.write_text(f, "// header\npub struct Foo {\n  x: u64\n}\npub fn bar(a: u64) -> u64 {\n  a + 1\n}\npriv enum Baz { A, B }\n")?
+        let cfg = Config { provider: .OpenRouter, model: "mock", api_key: "", base_url: "http://127.0.0.1:1/v1", print_mode: true }
+        let state = ToolState {}
+        let res = execute_tool("code_outline", "{\"file_path\":${json_quote(f)}}", cfg, mut state)
+        assert res.ok
+        assert res.output.contains("L2: pub struct Foo")
+        assert res.output.contains("L5: pub fn bar")
+        assert res.output.contains("L8: priv enum Baz")
+
+        // Secret file protection applies to code_outline too
+        let envf = std.path.join(tmp.path(), ".env")
+        std.sys.write_text(envf, "API_KEY=secret\n")?
+        let blocked = execute_tool("code_outline", "{\"file_path\":${json_quote(envf)}}", cfg, mut state)
+        assert !blocked.ok
+    }
+}
+
+test "repo_map indexes code symbols across a directory and skips secret files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_repomap_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sub = std.path.join(tmp.path(), "src")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(std.path.join(sub, "engine.py"), "class Engine:\n    pass\ndef run_fast():\n    return 1\n")?
+        std.sys.write_text(std.path.join(sub, "ui.ts"), "export function renderBar() {}\nexport interface BarProps {}\n")?
+        std.sys.write_text(std.path.join(tmp.path(), ".env"), "SECRET=123\n")?
+        let cfg = Config { provider: .OpenRouter, model: "mock", api_key: "", base_url: "http://127.0.0.1:1/v1", print_mode: true }
+        let state = ToolState {}
+        let res = execute_tool("repo_map", "{\"directory_path\":${json_quote(tmp.path())}}", cfg, mut state)
+        assert res.ok
+        assert res.output.contains("src/engine.py")
+        assert res.output.contains("class Engine") && res.output.contains("def run_fast")
+        assert res.output.contains("src/ui.ts") && res.output.contains("export function renderBar")
+        assert !res.output.contains(".env")
+    }
+}
+
+test "web_fetch validates URLs, blocks metadata SSRF, and strips HTML cleanly" {
+    assert validate_web_fetch_url("https://example.com/docs") is .None
+    assert validate_web_fetch_url("http://example.com") is .None
+    assert validate_web_fetch_url("file:///etc/passwd") is .Some(_)
+    assert validate_web_fetch_url("http://169.254.169.254/latest/meta-data") is .Some(_)
+    assert validate_web_fetch_url("") is .Some(_)
+
+    let txt = strip_html_to_text("<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Hello &amp; Welcome</h1><p>Fast <b>Blood</b> &lt;0.0.25&gt;</p></body></html>")
+    assert txt.contains("Hello & Welcome")
+    assert txt.contains("Fast Blood <0.0.25>")
+    assert !txt.contains("alert(1)") && !txt.contains("color:red")
+}
+
+test "replace_in_file falls back to Anomaly pkg/diff tiered matcher on trailing whitespace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_fuzzy_edit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = std.path.join(tmp.path(), "ws.txt")
+        // File has trailing spaces on line 2; model omits them in old_string
+        std.sys.write_text(f, "alpha\nbeta   \ngamma\n")?
+        let cfg = Config { provider: .OpenRouter, model: "mock", api_key: "", base_url: "http://127.0.0.1:1/v1", print_mode: true }
+        let state = ToolState {}
+        let res = execute_tool("replace_in_file", "{\"file_path\":${json_quote(f)},\"old_string\":\"beta\",\"new_string\":\"BETA\"}", cfg, mut state)
+        assert res.ok
+        let after = std.sys.Fs.read_text(f)?
+        assert after.contains("BETA")
+    }
+}
+
+test "grep_search matches file_pattern against nested directory leaf names" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_nested_grep_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let deep = std.path.join(tmp.path(), "a/b/c")
+        std.sys.Fs.make_dir_all(deep)?
+        std.sys.write_text(std.path.join(deep, "mod.blood"), "let magic_token = 42\n")?
+        std.sys.write_text(std.path.join(deep, "note.txt"), "let magic_token = 99\n")?
+        let cfg = Config { provider: .OpenRouter, model: "mock", api_key: "", base_url: "http://127.0.0.1:1/v1", print_mode: true }
+        let state = ToolState {}
+        let res = execute_tool("grep_search", "{\"pattern\":\"magic_token\",\"directory_path\":${json_quote(tmp.path())},\"file_pattern\":\"*.blood\"}", cfg, mut state)
+        assert res.ok
+        assert res.output.contains("a/b/c/mod.blood:1:")
+        assert !res.output.contains("note.txt")
+    }
+}
+
+test "skill ranking weights reliability (failures penalize score) and supports fuzzy matching" {
+    let reliable = LearnedSkill { id: "s1", trigger: "deploy docker service", steps: "step1", step_count: 1, successes: 5, failures: 0, avg_ms: 100, best_ms: 80, last_used_ms: 1000 }
+    let flaky = LearnedSkill { id: "s2", trigger: "deploy docker service", steps: "step2", step_count: 1, successes: 5, failures: 20, avg_ms: 100, best_ms: 80, last_used_ms: 1000 }
+    let ranked = rank_skills([flaky, reliable], "deploy docker service")
+    assert ranked.len() == 2
+    assert ranked[0].id == "s1"
+
+    // Anomaly pkg/fuzzy fallback matches partial/typo query
+    let s = skill_match_score("benchmark release binary", "bench rel bin", 2)
+    assert s > 0
+}
+
+test "anthropic request merges consecutive tool_results and openai SSE dedupes tool names" {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "hi" },
+        ChatMessage { role: "tool", content: "res1", tool_call_id: "t1" },
+        ChatMessage { role: "tool", content: "res2", tool_call_id: "t2" },
+    ]
+    let body = build_anthropic_request_json("claude-sonnet-4-6", "sys", msgs, "[]", false)
+    assert body.contains("\"tool_use_id\":\"t1\"") && body.contains("\"tool_use_id\":\"t2\"")
+    // Both tool_result blocks must be inside a single merged user message
+    assert body.contains("},{\"type\":\"tool_result\",\"tool_use_id\":\"t2\"")
+
+    // Streamed tool call delta where provider resends full name must not double-append
+    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read_file\",\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+    let resp = parse_openai_sse(sse)
+    assert resp.tool_calls.len() == 1
+    assert resp.tool_calls[0].name == "read_file"
+    assert resp.tool_calls[0].arguments == "{\"file_path\":\"a.txt\"}"
+}
+
+test "readonly parallel tool classifier and selfdev 0.0.25 metadata" {
+    assert is_readonly_parallel_tool("read_file")
+    assert is_readonly_parallel_tool("code_outline")
+    assert is_readonly_parallel_tool("repo_map")
+    assert !is_readonly_parallel_tool("write_file")
+    assert !is_readonly_parallel_tool("apply_patch")
+    assert !is_readonly_parallel_tool("run_shell_command")
+    provide { std.sys.Host } {
+        let st = self_status_text(".")
+        assert st.contains("0.0.25")
+    }
+}
+
+test "undo_last_edit restores modified files and removes newly created files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_undo_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = std.path.join(tmp.path(), "edit_me.txt")
+        std.sys.write_text(f, "original content\n")?
+        let cfg = Config { provider: .OpenRouter, model: "mock", api_key: "", base_url: "http://127.0.0.1:1/v1", print_mode: false }
+        let state = ToolState {}
+
+        // Edit existing file -> undo restores original
+        let r1 = execute_tool("replace_in_file", "{\"file_path\":${json_quote(f)},\"old_string\":\"original\",\"new_string\":\"mutated\"}", cfg, mut state)
+        assert r1.ok
+        assert (std.sys.Fs.read_text(f)?) == "mutated content\n"
+        let u1 = execute_tool("undo_last_edit", "{}", cfg, mut state)
+        assert u1.ok
+        assert (std.sys.Fs.read_text(f)?) == "original content\n"
+
+        // Create new file -> undo deletes it
+        let nf = std.path.join(tmp.path(), "brand_new.txt")
+        let r2 = execute_tool("write_file", "{\"file_path\":${json_quote(nf)},\"content\":\"fresh\"}", cfg, mut state)
+        assert r2.ok
+        assert (std.sys.Fs.exists(nf)?)
+        let u2 = execute_tool("undo_last_edit", "{}", cfg, mut state)
+        assert u2.ok
+        assert !(std.sys.Fs.exists(nf)?)
+
+        // Empty stack reports cleanly
+        let u3 = execute_tool("undo_last_edit", "{}", cfg, mut state)
+        assert !u3.ok && u3.output.contains("No file edits to undo")
+    }
+}
+
+test "find_symbol locates declarations across files and ignores non-declarations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("radsim_findsym_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(std.path.join(tmp.path(), "alpha.blood"), "// call compute_turbo()\npub fn compute_turbo(x: u64) -> u64 { x }\n")?
+        std.sys.write_text(std.path.join(tmp.path(), "beta.py"), "def compute_turbo(n):\n    return n * 2\n")?
+        let cfg = Config { provider: .OpenRouter, model: "mock", api_key: "", base_url: "http://127.0.0.1:1/v1", print_mode: true }
+        let state = ToolState {}
+        let res = execute_tool("find_symbol", "{\"name\":\"compute_turbo\",\"directory_path\":${json_quote(tmp.path())}}", cfg, mut state)
+        assert res.ok
+        assert res.output.contains("alpha.blood L2: pub fn compute_turbo")
+        assert res.output.contains("beta.py L1: def compute_turbo")
+        assert !res.output.contains("L1: // call")
+        assert is_readonly_parallel_tool("find_symbol")
     }
 }

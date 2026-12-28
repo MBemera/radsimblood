@@ -71,7 +71,8 @@ pub fn decode_session_json(raw: str) -> Option<SessionData> {
     let cwd = cur.str_or("cwd", ".") catch { std.json.Bad { .. } => "." }
     let messages: Vec<ChatMessage> = []
 
-    if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+    if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(arr_v) {
+        let arr = arr_v
         loop (i: u64 = 0) {
             let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
             let .Some(item) = elem_opt else { break }
@@ -79,7 +80,8 @@ pub fn decode_session_json(raw: str) -> Option<SessionData> {
             let content = item.str_or("content", "") catch { std.json.Bad { .. } => "" }
             let tcid = item.str_or("tool_call_id", "") catch { std.json.Bad { .. } => "" }
             let tcs: Vec<ToolCall> = []
-            if (item.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tc_arr) {
+            if (item.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tc_arr_v) {
+                let tc_arr = tc_arr_v
                 loop (j: u64 = 0) {
                     let tc_opt = tc_arr.next_elem() catch { std.json.Bad { .. } => .None }
                     let .Some(tc) = tc_opt else { break }

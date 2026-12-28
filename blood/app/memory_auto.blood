@@ -141,10 +141,17 @@ pub fn format_memory_hits(raw: str, max_hits: u64) -> str {
     out
 }
 
+priv fn is_trivial_memory_query(q: str) -> bool {
+    let low = to_ascii_lower(q.trim())
+    low.len() <= 2 || low == "ok" || low == "yes" || low == "no"
+        || low == "thanks" || low == "thank you" || low == "continue"
+        || low == "go" || low == "y" || low == "n"
+}
+
 pub fn auto_memory_recall_at(query: str, data_dir: str, cwd: str, bbb_bin: str) -> str needs { std.sys.Process } {
     let query_raw = query.trim()
     let bin_trim = bbb_bin.trim()
-    if query_raw.is_empty() || bin_trim.is_empty() {
+    if query_raw.is_empty() || bin_trim.is_empty() || is_trivial_memory_query(query_raw) {
         return ""
     }
     let q = truncate_utf8(query_raw, 400)
@@ -156,7 +163,7 @@ pub fn auto_memory_recall_at(query: str, data_dir: str, cwd: str, bbb_bin: str) 
     if !built.error.is_empty() {
         return ""
     }
-    let res = run_cmd_capture(bin_trim, built.args, cwd, 20)
+    let res = run_cmd_capture(bin_trim, built.args, cwd, 3)
     if !res.ok {
         return ""
     }

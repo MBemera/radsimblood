@@ -25,10 +25,16 @@ pub fn truecolor_enabled() -> bool needs { std.sys.Env, std.sys.Stdio } {
     true
 }
 
-/// Strip control characters and trim a title to a single safe line.
+/// Strip ANSI escape sequences and control characters using Anomaly's pkg/ansi,
+/// then trim to a single safe line for terminal chrome.
 pub fn sanitize_chrome_text(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let source = raw.trim()
+    let stripped = std.bytes.Bytes.with_capacity(raw.len())
+    let pending = ansi.Pending.None
+    let rb: [u8] = raw
+    ansi.strip_into(rb, mut pending, ansi.Strip.All, mut stripped)
+    let clean = stripped.to_str() catch { std.Malformed { .. } => raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    let source = clean.trim()
     let limit = if source.len() > 120 { source.floor_char_boundary(120) } else { source.len() }
     let i: u64 = 0
     while i < limit {
@@ -42,6 +48,59 @@ pub fn sanitize_chrome_text(raw: str) -> str {
     }
     let s = out.to_str() catch { std.Malformed { .. } => "" }
     s.trim().clone()
+}
+
+/// Strip ANSI escape sequences from untrusted tool/model text for clean previews.
+pub fn strip_ansi_text(raw: str) -> str {
+    if !raw.contains("\x1b") { return raw.clone() }
+    let dst = std.bytes.Bytes.with_capacity(raw.len())
+    let pending = ansi.Pending.None
+    let rb: [u8] = raw
+    ansi.strip_into(rb, mut pending, ansi.Strip.All, mut dst)
+    dst.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+/// SGR mouse click reporting (button press/release with column/row coordinates).
+pub fn osc_mouse_on() -> str { "\x1b[?1000h\x1b[?1006h" }
+pub fn osc_mouse_off() -> str { "\x1b[?1000l\x1b[?1006l" }
+
+pub struct SgrMouseEvent {
+    pub button: u64 = 0
+    pub col: u64 = 0
+    pub row: u64 = 0
+    pub pressed: bool = false
+}
+
+priv fn parse_ascii_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+/// Parse an SGR mouse sequence body `<btn;col;rowM` or `<btn;col;rowm`.
+pub fn parse_sgr_mouse_body(body: str) -> Option<SgrMouseEvent> {
+    if body.len() < 6 || !body.starts_with("<") { return .None }
+    let last = body.byte(body.len() - 1)
+    if last != 'M' && last != 'm' { return .None }
+    let pressed = last == 'M'
+    let inner = body[1..body.len() - 1]
+    let p1 = try { inner.find(";")? } catch { NotFound { .. } => return .None }
+    let rest1 = inner[p1 + 1..]
+    let p2 = try { rest1.find(";")? } catch { NotFound { .. } => return .None }
+    let btn_s = inner[0..p1]
+    let col_s = rest1[0..p2]
+    let row_s = rest1[p2 + 1..]
+    let .Some(btn) = parse_ascii_u64(btn_s) else { return .None }
+    let .Some(col) = parse_ascii_u64(col_s) else { return .None }
+    let .Some(row) = parse_ascii_u64(row_s) else { return .None }
+    .Some(SgrMouseEvent { button: btn, col: col, row: row, pressed: pressed })
 }
 
 /// OSC 0/2: set terminal window/tab title.
@@ -189,7 +248,8 @@ pub fn finish_turn_chrome(provider: str, model: str, ok: bool, elapsed_ms: u64, 
 
 pub fn restore_chrome() needs { std.sys.Env, std.sys.Stdio } {
     if !ux_enabled() { return }
-    let out = osc_progress_clear()
+    let out = osc_mouse_off()
+    out.push(osc_progress_clear())
     out.push(osc_cursor_shape("default"))
     out.push(osc_title(""))
     ux_write(out)

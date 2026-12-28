@@ -4,10 +4,20 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Optional local linker workaround (only used if it exists).
-if [ -z "${BLOOD_CC:-}" ] && [ -x "$HOME/.blood/bin/blood-cc-lld" ]; then
-    export BLOOD_CC="$HOME/.blood/bin/blood-cc-lld"
+# Optional local Clang driver (Blood 0.0.25 LTO requires a clang* basename).
+if [ -z "${BLOOD_CC:-}" ]; then
+    if command -v clang >/dev/null 2>&1; then
+        export BLOOD_CC="$(command -v clang)"
+    elif [ -x "$HOME/.blood/bin/blood-cc-lld" ]; then
+        TARGET_CLANG="$(awk '/^exec /{print $2; exit}' "$HOME/.blood/bin/blood-cc-lld" 2>/dev/null || true)"
+        if [ -n "$TARGET_CLANG" ] && [ -x "$TARGET_CLANG" ]; then
+            export BLOOD_CC="$TARGET_CLANG"
+        else
+            export BLOOD_CC="$HOME/.blood/bin/blood-cc-lld"
+        fi
+    fi
 fi
+export BLOOD_CPU="${BLOOD_CPU:-native}"
 
 mkdir -p "$ROOT_DIR/blood/bin"
 OUT="$ROOT_DIR/blood/bin/radsim-blood"
@@ -17,7 +27,6 @@ BBB_WORK=""
 trap 'rm -f "$OUT_TMP" "$BBB_TMP"; [ -n "$BBB_WORK" ] && rm -rf "$BBB_WORK"' EXIT
 
 cd "$ROOT_DIR/blood"
-blood load .
 blood build --release --opt 3 --lto full radsim_blood.main -o "$OUT_TMP"
 
 if command -v strip >/dev/null 2>&1; then

@@ -50,7 +50,11 @@ pub fn build_openai_request_json(
     b.push_str("{\"model\":")
     std.json.push_str(mut b, model)
     b.push_str(",\"stream\":")
-    b.push_str(if stream { "true" } else { "false" })
+    if stream {
+        b.push_str("true,\"stream_options\":{\"include_usage\":true}")
+    } else {
+        b.push_str("false")
+    }
     b.push_str(",\"messages\":[")
 
     // System message first
@@ -133,15 +137,28 @@ pub fn build_anthropic_request_json(
     b.push_str(",\"messages\":[")
 
     let first = true
-    for m in messages {
+    let i: u64 = 0
+    while i < messages.len() {
+        let m = messages[i]
         if !first { b.push_str(",") }
         first = false
         if m.role == "tool" {
-            b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
-            std.json.push_str(mut b, m.tool_call_id)
-            b.push_str(",\"content\":")
-            std.json.push_str(mut b, m.content)
-            b.push_str("}]}")
+            // Merge consecutive tool results into a single Anthropic user message.
+            b.push_str("{\"role\":\"user\",\"content\":[")
+            let k: u64 = 0
+            while i < messages.len() && messages[i].role == "tool" {
+                let tm = messages[i]
+                if k > 0 { b.push_str(",") }
+                b.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                std.json.push_str(mut b, tm.tool_call_id)
+                b.push_str(",\"content\":")
+                std.json.push_str(mut b, tm.content)
+                b.push_str("}")
+                k += 1
+                i += 1
+            }
+            b.push_str("]}")
+            continue
         } else if m.role == "assistant" && !m.tool_calls.is_empty() {
             b.push_str("{\"role\":\"assistant\",\"content\":[")
             let has_block = false
@@ -159,11 +176,8 @@ pub fn build_anthropic_request_json(
                 b.push_str(",\"name\":")
                 std.json.push_str(mut b, tc.name)
                 b.push_str(",\"input\":")
-                if tc.arguments.trim().is_empty() {
-                    b.push_str("{}")
-                } else {
-                    b.push_str(tc.arguments)
-                }
+                let norm = normalize_tool_arguments(tc.arguments)
+                b.push_str(norm)
                 b.push_str("}")
             }
             b.push_str("]}")
@@ -174,12 +188,165 @@ pub fn build_anthropic_request_json(
             std.json.push_str(mut b, m.content)
             b.push_str("}")
         }
+        i += 1
     }
 
     b.push_str("],\"tools\":")
     b.push_str(tools_json)
     b.push_str("}")
     b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Normalize and repair tool arguments emitted by open-weights models:
+/// strips markdown fences, unwraps double-encoded JSON strings, and repairs
+/// a missing closing brace when an object was truncated by one character.
+pub fn normalize_tool_arguments(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "{}" }
+    // Strip markdown code fence if wrapped (```json ... ``` or ``` ... ```)
+    if t.starts_with("```") {
+        let nl = try { t.find("\n")? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+        if nl != 0xFFFF_FFFFu64 {
+            let body = t[nl + 1..].trim()
+            if body.ends_with("```") && body.len() >= 3 {
+                t = body[0..body.len() - 3].trim()
+            } else {
+                t = body
+            }
+        }
+    }
+    if t.is_empty() { return "{}" }
+    // Unwrap double-encoded JSON string: "\"{\\\"a\\\":1}\"" -> "{\"a\":1}"
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+        let wrapped = "{\"v\":$t}"
+        let cur = std.json.Cursor.new(wrapped)
+        let inner = cur.str_or("v", "") catch { std.json.Bad { .. } => "" }
+        let it = inner.trim()
+        if it.starts_with("{") {
+            t = it
+        }
+    }
+    // Extract first {...} object if surrounded by stray prose
+    if !t.starts_with("{") {
+        let lb = try { t.find("{")? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+        if lb != 0xFFFF_FFFFu64 {
+            t = t[lb..].trim()
+        }
+    }
+    if t.starts_with("{") && !t.ends_with("}") {
+        // Count unbalanced braces outside strings to repair simple truncation
+        let depth: i64 = 0
+        let in_str = false
+        let esc = false
+        let i: u64 = 0
+        while i < t.len() {
+            let c = t.byte(i)
+            if in_str {
+                if esc { esc = false }
+                else if c == '\\' { esc = true }
+                else if c == '"' { in_str = false }
+            } else {
+                if c == '"' { in_str = true }
+                else if c == '{' { depth += 1 }
+                else if c == '}' { depth -= 1 }
+            }
+            i += 1
+        }
+        if depth > 0 && depth <= 3 && !in_str {
+            let fixed = t.clone()
+            let k: i64 = 0
+            while k < depth {
+                fixed.push("}")
+                k += 1
+            }
+            return fixed
+        }
+    }
+    if t.starts_with("{") { t.clone() } else { "{}" }
+}
+
+/// Strip inline <think>...</think> and <thinking>...</thinking> blocks emitted
+/// by DeepSeek/Qwen/GLM open-weights models so reasoning never leaks into final text.
+pub fn strip_think_tags(text: str) -> str {
+    if !text.contains("<think") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0
+    while pos < text.len() {
+        let open_pos = try { text.find_from("<think", pos)? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+        if open_pos == 0xFFFF_FFFFu64 {
+            out.push_str(text[pos..])
+            break
+        }
+        // Verify tag is <think> or <thinking>
+        let after_tag: u64 = if bytes_match_at(text, open_pos, "<think>") {
+            open_pos + 7
+        } else if bytes_match_at(text, open_pos, "<thinking>") {
+            open_pos + 10
+        } else {
+            out.push_str(text[pos..open_pos + 6])
+            pos = open_pos + 6
+            continue
+        }
+        if open_pos > pos {
+            out.push_str(text[pos..open_pos])
+        }
+        let close_tag = if after_tag == open_pos + 7 { "</think>" } else { "</thinking>" }
+        let close_pos = try { text.find_from(close_tag, after_tag)? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+        if close_pos == 0xFFFF_FFFFu64 {
+            // Unclosed think block: drop trailing thinking content
+            break
+        }
+        pos = close_pos + close_tag.len()
+        while pos < text.len() && (text.byte(pos) == '\n' || text.byte(pos) == '\r') {
+            pos += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Recover inline `<tool_call>{...}</tool_call>` blocks emitted by open-weights
+/// models (Qwen/DeepSeek/Hermes) when native tool_calls array is empty.
+pub fn extract_inline_tool_calls(text: str, mut out: Vec<ToolCall>) -> str {
+    if !text.contains("<tool_call>") { return text.clone() }
+    let cleaned = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0
+    let idx: u64 = out.len()
+    while pos < text.len() {
+        let open = try { text.find_from("<tool_call>", pos)? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+        if open == 0xFFFF_FFFFu64 {
+            cleaned.push_str(text[pos..])
+            break
+        }
+        if open > pos { cleaned.push_str(text[pos..open]) }
+        let start = open + 11
+        let close = try { text.find_from("</tool_call>", start)? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+        if close == 0xFFFF_FFFFu64 {
+            cleaned.push_str(text[open..])
+            break
+        }
+        let body = text[start..close].trim()
+        let cur = std.json.Cursor.new(body)
+        let name = cur.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        if !name.trim().is_empty() {
+            let args_raw = if (cur.opt_field("arguments") catch { std.json.Bad { .. } => .None }) is .Some(ac) {
+                let rb = ac.raw() catch { std.json.Bad { .. } => b"{}"[..] }
+                std.text.from_utf8_lossy(rb)
+            } else if (cur.opt_field("parameters") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+                let rb = pc.raw() catch { std.json.Bad { .. } => b"{}"[..] }
+                std.text.from_utf8_lossy(rb)
+            } else {
+                "{}"
+            }
+            out.push(ToolCall {
+                id: "inline_call_$idx",
+                name: name.trim().clone(),
+                arguments: normalize_tool_arguments(args_raw),
+            })
+            idx += 1
+        }
+        pos = close + 12
+    }
+    cleaned.to_str() catch { std.Malformed { .. } => text.clone() }
 }
 
 priv fn extract_raw_json_array(cur: std.json.Cursor, field: str) -> str {
@@ -412,20 +579,33 @@ pub fn parse_openai_response(body: str) -> ApiResponse {
     if (choice.opt_field("message") catch { std.json.Bad { .. } => .None }) is .Some(msg) {
         resp.text = msg.str_or("content", "") catch { std.json.Bad { .. } => "" }
         resp.reasoning_details = extract_raw_json_array(msg, "reasoning_details")
-        if (msg.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tcs) {
+        if (msg.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tcs_v) {
+            let tcs = tcs_v
             loop (i: u64 = 0) {
                 let elem_opt = tcs.next_elem() catch { std.json.Bad { .. } => .None }
                 let .Some(tc) = elem_opt else { break }
                 let id = tc.str_or("id", "call_$i") catch { std.json.Bad { .. } => "call_$i" }
                 if (tc.opt_field("function") catch { std.json.Bad { .. } => .None }) is .Some(fn_obj) {
                     let name = fn_obj.str_or("name", "") catch { std.json.Bad { .. } => "" }
-                    let args = fn_obj.str_or("arguments", "{}") catch { std.json.Bad { .. } => "{}" }
+                    let args_raw = fn_obj.str_or("arguments", "") catch { std.json.Bad { .. } => "" }
+                    let args = if !args_raw.is_empty() {
+                        normalize_tool_arguments(args_raw)
+                    } else if (fn_obj.opt_field("arguments") catch { std.json.Bad { .. } => .None }) is .Some(ac) {
+                        let rb = ac.raw() catch { std.json.Bad { .. } => b"{}"[..] }
+                        normalize_tool_arguments(std.text.from_utf8_lossy(rb))
+                    } else {
+                        "{}"
+                    }
                     if !name.is_empty() {
-                        resp.tool_calls.push(ToolCall { id: id, name: name, arguments: args })
+                        resp.tool_calls.push(ToolCall { id: id, name: name.trim().clone(), arguments: args })
                     }
                 }
                 continue(i + 1)
             }
+        }
+        resp.text = strip_think_tags(resp.text)
+        if resp.tool_calls.is_empty() && resp.text.contains("<tool_call>") {
+            resp.text = extract_inline_tool_calls(resp.text, mut resp.tool_calls).trim().clone()
         }
     }
     resp
@@ -548,7 +728,8 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
             if !chunk.is_empty() {
                 text_buf.push_str(chunk)
             }
-            if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds) {
+            if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds_v) {
+                let rds = rds_v
                 loop (r: u64 = 0) {
                     let elem_opt = rds.next_elem() catch { std.json.Bad { .. } => .None }
                     let .Some(rd_elem) = elem_opt else { break }
@@ -556,7 +737,8 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
                     continue(r + 1)
                 }
             }
-            if (delta.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tcs) {
+            if (delta.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tcs_v) {
+                let tcs = tcs_v
                 loop (k: u64 = 0) {
                     let elem_opt = tcs.next_elem() catch { std.json.Bad { .. } => .None }
                     let .Some(tc) = elem_opt else { break }
@@ -571,7 +753,13 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
                     if (tc.opt_field("function") catch { std.json.Bad { .. } => .None }) is .Some(fn_obj) {
                         let name_part = fn_obj.str_or("name", "") catch { std.json.Bad { .. } => "" }
                         let arg_part = fn_obj.str_or("arguments", "") catch { std.json.Bad { .. } => "" }
-                        if !name_part.is_empty() { tc_names[idx].push(name_part) }
+                        if !name_part.is_empty() {
+                            if tc_names[idx].is_empty() {
+                                tc_names[idx] = name_part
+                            } else if tc_names[idx] != name_part && !tc_names[idx].ends_with(name_part) {
+                                tc_names[idx].push(name_part)
+                            }
+                        }
                         if !arg_part.is_empty() { tc_args[idx].push(arg_part) }
                     }
                     continue(k + 1)
@@ -583,12 +771,16 @@ pub fn parse_openai_sse(body: str) -> ApiResponse {
     for i in 0..tc_names.len() {
         if !tc_names[i].is_empty() {
             let id = if tc_ids[i].is_empty() { "call_$i" } else { tc_ids[i].clone() }
-            let args = if tc_args[i].is_empty() { "{}" } else { tc_args[i].clone() }
-            resp.tool_calls.push(ToolCall { id: id, name: tc_names[i].clone(), arguments: args })
+            let args = normalize_tool_arguments(tc_args[i].clone())
+            resp.tool_calls.push(ToolCall { id: id, name: tc_names[i].trim().clone(), arguments: args })
         }
     }
     resp.reasoning_details = encode_reasoning_details(rd_items)
-    resp.text = text_buf.to_str() catch { std.Malformed { .. } => resp.text }
+    let raw_text = text_buf.to_str() catch { std.Malformed { .. } => resp.text }
+    resp.text = strip_think_tags(raw_text)
+    if resp.tool_calls.is_empty() && resp.text.contains("<tool_call>") {
+        resp.text = extract_inline_tool_calls(resp.text, mut resp.tool_calls).trim().clone()
+    }
 
     if resp.error is .None && resp.stop_reason == "error" {
         let detail = if !native_stop_reason.is_empty() {
@@ -614,7 +806,8 @@ pub fn parse_anthropic_response(body: str) -> ApiResponse {
         resp.usage.input_tokens = u.u64_or("input_tokens", 0) catch { std.json.Bad { .. } => 0 }
         resp.usage.output_tokens = u.u64_or("output_tokens", 0) catch { std.json.Bad { .. } => 0 }
     }
-    if (cur.opt_field("content") catch { std.json.Bad { .. } => .None }) is .Some(blocks) {
+    if (cur.opt_field("content") catch { std.json.Bad { .. } => .None }) is .Some(blocks_v) {
+        let blocks = blocks_v
         loop (i: u64 = 0) {
             let elem_opt = blocks.next_elem() catch { std.json.Bad { .. } => .None }
             let .Some(blk) = elem_opt else { break }
@@ -644,6 +837,7 @@ pub fn parse_anthropic_response(body: str) -> ApiResponse {
 /// Parse an Anthropic Messages SSE stream body.
 pub fn parse_anthropic_sse(body: str) -> ApiResponse {
     let resp = ApiResponse {}
+    let text_buf = std.bytes.Bytes.with_capacity(if body.len() > 256 { body.len() / 2 } else { 128 })
     let tc_ids: Vec<str> = []
     let tc_names: Vec<str> = []
     let tc_args: Vec<str> = []
@@ -688,7 +882,7 @@ pub fn parse_anthropic_sse(body: str) -> ApiResponse {
                 let dt = delta.str_or("type", "") catch { std.json.Bad { .. } => "" }
                 if dt == "text_delta" {
                     let t = delta.str_or("text", "") catch { std.json.Bad { .. } => "" }
-                    resp.text.push(t)
+                    if !t.is_empty() { text_buf.push_str(t) }
                 } else if dt == "input_json_delta" {
                     if cur_tool_idx is .Some(idx) {
                         let pj = delta.str_or("partial_json", "") catch { std.json.Bad { .. } => "" }
@@ -708,10 +902,11 @@ pub fn parse_anthropic_sse(body: str) -> ApiResponse {
 
     for i in 0..tc_names.len() {
         if !tc_names[i].is_empty() {
-            let args = if tc_args[i].trim().is_empty() { "{}" } else { tc_args[i].clone() }
+            let args = normalize_tool_arguments(tc_args[i].clone())
             resp.tool_calls.push(ToolCall { id: tc_ids[i].clone(), name: tc_names[i].clone(), arguments: args })
         }
     }
+    resp.text = text_buf.to_str() catch { std.Malformed { .. } => "" }
     resp
 }
 
@@ -732,6 +927,7 @@ priv struct StreamDisplay {
     pub text_started: bool = false
     pub spinner_cleared: bool = false
     pub any_output: bool = false
+    pub in_think_tag: bool = false
 }
 
 
@@ -764,7 +960,7 @@ priv fn display_reasoning_chunk(text: str, mut d: StreamDisplay) needs { std.sys
             stream_write("\x1b[0m\n")
             d.text_started = false
         }
-        stream_write("  \x1b[2m")
+        stream_write("  \x1b[38;2;140;50;72m╭─ ◆ reasoning\x1b[0m\n  \x1b[2m")
         d.reasoning_started = true
     }
     stream_write(gated)
@@ -773,9 +969,40 @@ priv fn display_reasoning_chunk(text: str, mut d: StreamDisplay) needs { std.sys
 
 priv fn display_text_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdio } {
     if text.is_empty() { return }
+    // Route inline <think>...</think> chunks to reasoning display on open-weights models.
+    if d.in_think_tag {
+        let close = try { text.find("</think>")? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+        if close == 0xFFFF_FFFFu64 {
+            display_reasoning_chunk(text, mut d)
+            return
+        }
+        if close > 0 {
+            display_reasoning_chunk(text[0..close], mut d)
+        }
+        d.in_think_tag = false
+        let rest = text[close + 8..]
+        if !rest.is_empty() {
+            display_text_chunk(rest, mut d)
+        }
+        return
+    }
+    if text.contains("<think>") {
+        let open = try { text.find("<think>")? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
+        if open != 0xFFFF_FFFFu64 {
+            if open > 0 {
+                display_text_chunk(text[0..open], mut d)
+            }
+            d.in_think_tag = true
+            let rest = text[open + 7..]
+            if !rest.is_empty() {
+                display_text_chunk(rest, mut d)
+            }
+            return
+        }
+    }
     stream_clear_spinner(mut d)
     if d.reasoning_started {
-        stream_write("\x1b[0m\n")
+        stream_write("\x1b[0m\n  \x1b[38;2;140;50;72m╰─\x1b[0m\n")
         d.reasoning_started = false
     }
     if !d.text_started && d.agent_style {
@@ -794,7 +1021,7 @@ priv fn display_text_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdi
 priv fn finish_stream_display(mut d: StreamDisplay, final_text: str) needs { std.sys.Stdio } {
     stream_clear_spinner(mut d)
     if d.reasoning_started {
-        stream_write("\x1b[0m\n")
+        stream_write("\x1b[0m\n  \x1b[38;2;140;50;72m╰─\x1b[0m\n")
         d.reasoning_started = false
     }
     if d.text_started {
@@ -832,7 +1059,8 @@ priv fn display_sse_event(data: str, is_anthropic: bool, mut d: StreamDisplay) n
         return
     }
 
-    if (cur.opt_field("choices") catch { std.json.Bad { .. } => .None }) is .Some(choices) {
+    if (cur.opt_field("choices") catch { std.json.Bad { .. } => .None }) is .Some(choices_v) {
+        let choices = choices_v
         if (choices.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(choice) {
             if (choice.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(delta) {
                 // OpenRouter/DeepSeek can send the same reasoning text in more than
@@ -853,7 +1081,8 @@ priv fn display_sse_event(data: str, is_anthropic: bool, mut d: StreamDisplay) n
                     }
                 }
                 if !shown_reasoning {
-                    if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds) {
+                    if (delta.opt_field("reasoning_details") catch { std.json.Bad { .. } => .None }) is .Some(rds_v) {
+                        let rds = rds_v
                         loop (r: u64 = 0) {
                             if shown_reasoning { break }
                             let elem_opt = rds.next_elem() catch { std.json.Bad { .. } => .None }

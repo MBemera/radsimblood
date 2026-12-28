@@ -47,6 +47,16 @@ priv fn bleed_key_pressed() -> bool needs { std.sys.Stdio } {
     n > 0
 }
 
+pub fn bleed_sound_enabled(setting: str) -> bool { parse_bool_toggle(setting) ?? true }
+
+/// Start the sound in its own session, so it neither blocks the animation nor
+/// ends with the helper shell. Returns the player's pid, or "" without a player.
+priv fn bleed_start_sound(path: str) -> str needs { std.sys.Process } {
+    let script = "[ -f \"$$1\" ] || exit 1; for p in pw-play paplay afplay; do command -v $$p >/dev/null 2>&1 || continue; if command -v setsid >/dev/null 2>&1; then setsid $$p \"$$1\" </dev/null >/dev/null 2>&1 & else $$p \"$$1\" </dev/null >/dev/null 2>&1 & fi; echo $$!; exit 0; done; exit 1"
+    let r = run_cmd_capture("sh", ["-c", script, "sh", path.clone()], "", 2)
+    if r.ok { r.output.trim().clone() } else { "" }
+}
+
 /// Play the boot animation chosen by `animation_level`: full bleeds down the
 /// screen, subtle animates the banner in place, off prints it.
 pub fn play_boot() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -81,6 +91,7 @@ priv fn play_bleed() -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
     let cols = size[1].parse_u64() ?? 0
     if rows < BLEED_MIN_ROWS || cols < BLEED_MIN_COLS { return false }
 
+    let sound = if bleed_sound_enabled(load_settings_string("boot_sound", "on")) { bleed_start_sound(std.path.join(dir, "bleed.ogg")) } else { "" }
     bleed_write("$HIDE_CURSOR\x1b7")
     let start = std.sys.Clock.now()
     let frame: u64 = 0
@@ -102,6 +113,7 @@ priv fn play_bleed() -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
         skipped = bleed_key_pressed()
         frame = bleed_next_frame(std.sys.Clock.now() - start, frame)
     }
+    if skipped && !sound.is_empty() { let _k = run_cmd_capture("kill", [sound], "", 5) }
     let finish = if revealed { "" } else { bleed_reveal_seq(rows) }
     let clear = if prev is .Some(p) { bleed_delete_seq(p) } else { "" }
     bleed_write("$SYNC_BEGIN$finish$clear\x1b8$SYNC_END$SHOW_CURSOR")

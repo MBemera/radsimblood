@@ -85,7 +85,8 @@ pub fn parse_runpodctl_pods_json(raw: str) -> Vec<RunPodPod> {
             } else {
                 cur.opt_field("data") catch { std.json.Bad { .. } => .None }
             }
-        if arr_opt is .Some(arr) {
+        if arr_opt is .Some(arr_v) {
+            let arr = arr_v
             loop {
                 let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
                 let .Some(elem) = elem_opt else { break }
@@ -185,7 +186,8 @@ pub fn parse_models_response(raw: str) -> Vec<str> {
     let t = raw.trim()
     if t.is_empty() { return ids }
     let cur = std.json.Cursor.new(t)
-    if (cur.opt_field("data") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+    if (cur.opt_field("data") catch { std.json.Bad { .. } => .None }) is .Some(arr_v) {
+        let arr = arr_v
         loop {
             let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
             let .Some(elem) = elem_opt else { break }
