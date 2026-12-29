@@ -1,0 +1,7 @@
+Package {
+    name: "motion_demo"
+    src: "."
+    entry: "motion_demo.main"
+    caps: [.Stdio, .Clock, .Env, .Fs, .Tty]
+    deps: [Dep { name: "motion", source: .Blood }]
+}

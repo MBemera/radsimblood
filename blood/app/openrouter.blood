@@ -47,7 +47,7 @@ pub fn parse_openrouter_models_json(raw: str) -> Vec<ModelEntry> {
         if id.trim().is_empty() { continue }
         let name = elem.str_or("name", "") catch { std.json.Bad { .. } => "" }
         let label = if name.trim().is_empty() { id.clone() } else { name }
-        models.push(ModelEntry { provider: "openrouter", id: id.trim().clone(), label: label })
+        models.push(ModelEntry { provider: "openrouter", id: id.trim().clone(), label: label, context_length: elem.u64_or("context_length", 0) catch { std.json.Bad { .. } => 0 } })
     }
     models
 }
@@ -72,6 +72,7 @@ pub fn encode_openrouter_models_json(models: [ModelEntry]) -> str {
         std.json.push_str(mut b, m.id)
         b.push_str(",\"label\":")
         std.json.push_str(mut b, m.label)
+        if m.context_length > 0 { b.push_str(",\"context_length\":${m.context_length}") }
         b.push_str("}")
     }
     b.push_str("]}\n")
@@ -92,7 +93,7 @@ pub fn decode_openrouter_models_json(raw: str) -> Vec<ModelEntry> {
             if id.trim().is_empty() { continue }
             let label = elem.str_or("label", "") catch { std.json.Bad { .. } => "" }
             let use_label = if label.trim().is_empty() { id.clone() } else { label }
-            models.push(ModelEntry { provider: "openrouter", id: id.trim().clone(), label: use_label })
+            models.push(ModelEntry { provider: "openrouter", id: id.trim().clone(), label: use_label, context_length: elem.u64_or("context_length", 0) catch { std.json.Bad { .. } => 0 } })
         }
     }
     models
@@ -296,4 +297,65 @@ pub fn format_openrouter_models_count(models: [ModelEntry]) -> str {
         if to_ascii_lower(m.id).contains(":free") { with_free += 1 }
     }
     "OpenRouter live catalog: ${models.len()} models ($with_free free variants).\n"
+}
+
+/// Parse the exact API ID locally. Never fetch a pasted URL or fuzzy-match a card.
+pub fn clean_model_input(raw: str) -> str {
+    let text = raw.trim()
+    let value = if text.starts_with("\x1bv") || text.starts_with("\x1bV") {
+        text[2..].trim().clone()
+    } else { text.clone() }
+    value
+}
+
+pub fn openrouter_card_id(raw: str) -> Option<str> {
+    let value = clean_model_input(raw)
+    let id = value.clone()
+    if value.starts_with("{") {
+        if !value.ends_with("}") { return .None }
+        let card = std.json.Cursor.new(value)
+        id = card.str_or("id", "") catch { std.json.Bad { .. } => "" }
+    } else {
+        let lower = to_ascii_lower(value)
+        for prefix in ["https://openrouter.ai/", "https://www.openrouter.ai/", "openrouter.ai/", "www.openrouter.ai/"] {
+            if lower.starts_with(prefix) {
+                let end = prefix.len()
+                while end < value.len() && value.byte(end) != '?' && value.byte(end) != '#' { end += 1 }
+                if end > prefix.len() && value.byte(end - 1) == '/' { end -= 1 }
+                let path = value[prefix.len()..end].clone()
+                let parts = path.split("/")
+                if parts.len() < 2 || parts[0] == "api" || parts[0] == "models" { return .None }
+                if parts.len() > 3 { return .None }
+                if parts.len() == 3 && !parts[2].is_empty() && parts[2] != "api" && parts[2] != "providers" && parts[2] != "activity" && parts[2] != "apps" && parts[2] != "performance" { return .None }
+                id = parts[0].clone()
+                id.push("/")
+                id.push(parts[1].replace("%3A", ":").replace("%3a", ":"))
+                break
+            }
+        }
+    }
+    let fields = id.split("/")
+    if fields.len() != 2 || id.len() > 256 { return .None }
+    if fields[0].contains(":") || fields[0] == "~" || fields[1].starts_with("~") { return .None }
+    for field in fields {
+        if field.is_empty() || field.starts_with(".") || field.ends_with(":") || field.contains("::") { return .None }
+        for i in 0..field.len() {
+            let b = field.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+            if i == 0 && b == '~' { continue }
+            if i > 0 && (b == '_' || b == '-' || b == '.' || b == ':' || b == '+') { continue }
+            return .None
+        }
+    }
+    .Some(id)
+}
+
+/// Older catalogs omit context_length. Keep the existing fallback for unknown models.
+pub fn model_context_limit(provider: Provider, model: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    if provider == .OpenRouter {
+        for m in load_openrouter_models_cache() {
+            if m.id == model && m.context_length > 0 && m.context_length <= 1000000000 { return m.context_length }
+        }
+    }
+    128000
 }

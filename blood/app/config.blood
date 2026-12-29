@@ -557,6 +557,15 @@ pub fn read_runpodctl_apikey() -> Option<str> needs { std.sys.Env, std.sys.Fs } 
     .None
 }
 
+/// A card targets OpenRouter directly. Never forward another provider's generic key.
+pub fn openrouter_card_key(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.provider == .OpenRouter && cfg.base_url == default_base_url_for(.OpenRouter) && is_valid_api_key_value(cfg.api_key) {
+        return cfg.api_key.clone()
+    }
+    if lookup_env_or_dotenv("OPENROUTER_API_KEY", load_radsim_dotenv()) is .Some(key) { return key }
+    ""
+}
+
 pub fn resolve_api_key_for_provider(p: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
     let dotenv = load_radsim_dotenv()
     if lookup_env_or_dotenv("RADSIM_API_KEY", dotenv) is .Some(k) {
@@ -740,18 +749,33 @@ pub fn resolve_model_preference(
 /// Persist the selected provider/model into both ~/.radsim/settings.json and
 /// ~/.radsim/.env (preserving API keys) so the choice survives every restart.
 pub fn persist_provider_model_selection_at(config_dir: str, provider: Provider, model: str) -> bool needs { std.sys.Fs } {
+    if model.trim().is_empty() || model.contains("\n") || model.contains("\r") || model.contains("\"") { return false }
     let pstr = provider.as_str()
     let ok_settings = update_settings_json_at(config_dir, [
         JsonFieldPair { key: "last_provider", raw_value: json_quote(pstr) },
         JsonFieldPair { key: "last_model", raw_value: json_quote(model) },
     ])
-    let existing = read_dotenv_at(config_dir)
-    let key = match existing.get_cloned(provider_env_var_name(pstr)) {
-        .Some(v) => v.clone(),
-        .None => "",
+    if !ok_settings { return false }
+    // Replace only the selection. Preserve comments, provider keys and custom options.
+    let path = std.path.join(config_dir, ".env")
+    let content = "RADSIM_PROVIDER=\"$pstr\"\nRADSIM_MODEL=\"$model\"\n"
+    let present = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => return false }
+    if present {
+        let existing = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return false,
+            std.Malformed { .. } => return false,
+        }
+        for line in existing.lines() {
+            let trimmed = line.trim()
+            let body = if trimmed.starts_with("export ") { trimmed[7..].trim() } else { trimmed }
+            let eq = try { body.find("=")? } catch { NotFound { .. } => body.len() }
+            let key = body[0..eq].trim()
+            if key == "RADSIM_MODEL" || key == "RADSIM_PROVIDER" { continue }
+            content.push(line)
+            content.push("\n")
+        }
     }
-    let ok_env = write_env_file_at(config_dir, pstr, model, key)
-    ok_settings || ok_env
+    write_secure_file_0600(path, content)
 }
 
 pub fn persist_provider_model_selection(provider: Provider, model: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -868,6 +892,7 @@ pub fn resolve_config(cli: CliArgs) -> Config needs { std.sys.Env, std.sys.Fs } 
 }
 
 pub struct ModelEntry {
+    pub context_length: u64 = 0
     pub provider: str
     pub id: str
     pub label: str
