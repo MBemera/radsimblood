@@ -1101,8 +1101,7 @@ pub struct PopBarLayout {
     pub pill_end_col: u64
 }
 
-/// Sleek OpenCode/OpenTUI-inspired Pop Task Bar with model, real context meter,
-/// active task progress, and a clickable ON/OFF reasoning toggle pill.
+/// One-line status with a clickable reasoning trace control.
 pub fn render_pop_task_bar(
     model: str,
     ctx_tokens: u64,
@@ -1110,6 +1109,7 @@ pub fn render_pop_task_bar(
     todos: [TodoItem],
     show_reasoning: bool,
     cols: u64,
+    rate: f32,
 ) -> PopBarLayout {
     let limit = if ctx_limit == 0 { 128000 } else { ctx_limit }
     let pct: u64 = if ctx_tokens >= limit { 100 } else { (ctx_tokens * 100) / limit }
@@ -1121,96 +1121,38 @@ pub fn render_pop_task_bar(
         "\x1b[38;2;180;180;190m"
     }
 
-    // Shorten model id cleanly if needed
-    let short_model = if model.len() > 26 {
-        let slash = try { model.find("/")? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
-        if slash != 0xFFFF_FFFFu64 && slash + 1 < model.len() {
-            model[slash + 1..].clone()
-        } else {
-            model[0..26].clone()
-        }
-    } else {
-        model.clone()
-    }
-
+    // Reserve the toggle first and leave the last column clear to avoid wrapping.
+    let muted = "\x1b[38;2;161;165;179m"
+    let label = if cols < 2 { "" } else if cols <= 4 {
+        if show_reasoning { "+" } else { "-" }
+    } else if cols <= 10 {
+        if show_reasoning { "on" } else { "off" }
+    } else if show_reasoning { "traces on" } else { "traces off" }
+    let color = if show_reasoning { "\x1b[38;2;255;51;85m" } else { muted }
+    let room = if cols > label.len() + 1 { cols - label.len() - 1 } else { 0 }
+    let ctx = if room >= 26 { "  ${pct}% context" } else if room >= 12 { "  ${pct}%" } else { "" }
     let done: u64 = 0
-    let active_desc = ""
     for t in todos {
-        if t.status == "completed" {
-            done += 1
-        } else if t.status == "in_progress" && active_desc.is_empty() {
-            active_desc = t.description.clone()
-        }
+        if t.status == "completed" { done += 1 }
     }
-
-    // Track exact visible column position (1-based) so SGR mouse clicks hit the pill cleanly.
-    let vis_col: u64 = 1
-    let out = std.bytes.Bytes.with_capacity(512)
+    let progress = "  tasks $done/${todos.len()}"
+    let tasks = if !todos.is_empty() && room >= ctx.len() + progress.len() + 16 { progress } else { "" }
+    let max_model = if room > ctx.len() + tasks.len() + 2 { room - ctx.len() - tasks.len() - 2 } else { 0 }
+    let slash = try { model.find("/")? } catch { NotFound { .. } => model.len() }
+    let name = if slash + 1 < model.len() { model[slash + 1..].clone() } else { model.clone() }
+    let short = if max_model < 4 { "" } else if name.len() > max_model {
+        let end = name.floor_char_boundary(max_model - 3)
+        "${name[0..end]}..."
+    } else { name }
+    let gap = if short.is_empty() && ctx.is_empty() && tasks.is_empty() { "" } else { "  " }
+    let speed = "  ${format_rate(rate)} tok/s"
+    let used = short.str_width() + ctx.len() + tasks.len() + gap.len()
+    let metric = if rate >= 1.0 && used + speed.len() <= room { speed } else { "" }
+    let pill_start = 1 + used + metric.len()
+    let pill_end = pill_start + label.len() - 1
+    let out = std.bytes.Bytes.with_capacity(180)
     out.push_str(SYNC_BEGIN)
-
-    // Left badge: "  ◉ RADSIM "
-    out.push_str("  \x1b[48;2;159;18;57m\x1b[38;2;255;241;242m\x1b[1m ◉ RADSIM \x1b[0m ")
-    vis_col += 13
-
-    // Model segment
-    out.push_str("\x1b[38;2;255;241;242m")
-    out.push_str(short_model)
-    out.push_str("\x1b[0m")
-    vis_col += short_model.len()
-
-    // Context segment
-    let ctx_str = " · ctx ${format_tokens_compact(ctx_tokens)}/${format_tokens_compact(limit)} ${pct}%"
-    out.push_str("\x1b[2m · \x1b[0m")
-    out.push_str(ctx_color)
-    out.push_str("ctx ${format_tokens_compact(ctx_tokens)}/${format_tokens_compact(limit)} ${pct}%")
-    out.push_str("\x1b[0m")
-    vis_col += ctx_str.len()
-
-    // Active task segment (if any tasks exist)
-    if !todos.is_empty() {
-        let t_seg = " · tasks $done/${todos.len()}"
-        out.push_str("\x1b[2m · \x1b[0m\x1b[38;2;255;90;60mtasks $done/${todos.len()}\x1b[0m")
-        vis_col += t_seg.len()
-        if !active_desc.is_empty() && cols >= 100 {
-            let max_d: u64 = 24
-            let d_clean = if active_desc.len() > max_d {
-                let cut = active_desc.floor_char_boundary(max_d)
-                "${active_desc[0..cut]}…"
-            } else {
-                active_desc.clone()
-            }
-            out.push_str(" \x1b[2m(")
-            out.push_str(d_clean)
-            out.push_str(")\x1b[0m")
-            vis_col += d_clean.len() + 3
-        }
-    }
-
-    // Separator before clickable reasoning pill
-    out.push_str("  ")
-    vis_col += 2
-    let pill_start = vis_col
-
-    if show_reasoning {
-        // High-contrast arterial crimson active pill
-        let label = " ◆ THINK ON "
-        out.push_str("\x1b[48;2;225;29;72m\x1b[38;2;255;241;242m\x1b[1m")
-        out.push_str(label)
-        out.push_str("\x1b[0m")
-        vis_col += 12
-    } else {
-        // Muted obsidian inactive pill
-        let label = " ◇ THINK OFF "
-        out.push_str("\x1b[48;2;36;28;34m\x1b[38;2;160;140;148m")
-        out.push_str(label)
-        out.push_str("\x1b[0m")
-        vis_col += 13
-    }
-    let pill_end = vis_col - 1
-
-    if cols >= 88 {
-        out.push_str(" \x1b[2m[click/Alt+R]\x1b[0m")
-    }
+    out.push_str("\x1b[38;2;235;232;236m$short$ctx_color$ctx$muted$tasks$metric$gap$color$label\x1b[0m")
     out.push_str(SYNC_END)
     let rendered = out.to_str() catch { std.Malformed { .. } => "" }
     PopBarLayout { rendered: rendered, pill_start_col: pill_start, pill_end_col: pill_end }

@@ -924,10 +924,14 @@ priv struct StreamDisplay {
     pub agent_font_enabled: bool = false
     pub agent_font_style: u64 = 0
     pub reasoning_started: bool = false
+    pub trace_start: u64 = 0
+    pub trace_tick: u64 = 0
+    pub trace_newline: bool = false
     pub text_started: bool = false
     pub spinner_cleared: bool = false
     pub any_output: bool = false
-    pub in_think_tag: bool = false
+    pub closing_tag: str = ""
+    pub pending_tag: str = ""
 }
 
 
@@ -938,7 +942,7 @@ priv fn stream_write(s: str) needs { std.sys.Stdio } {
 
 priv fn stream_clear_spinner(mut d: StreamDisplay) needs { std.sys.Stdio } {
     if !d.spinner_cleared {
-        stream_write("\r\x1b[2K")
+        if d.agent_style { stream_write("\r\x1b[2K") }
         d.spinner_cleared = true
     }
 }
@@ -951,60 +955,102 @@ pub fn reasoning_delta_text(show_reasoning: bool, text: str) -> str {
     }
 }
 
-priv fn display_reasoning_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdio } {
-    let gated = reasoning_delta_text(d.show_reasoning, text)
-    if gated.is_empty() { return }
+pub fn step_spinner(tick: u64) -> str {
+    let frames = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"]
+    "\x1b[38;2;255;160;180m${frames[tick%10]}\x1b[0m"
+}
+
+priv fn finish_trace(mut d: StreamDisplay) needs { std.sys.Stdio, std.sys.Clock } {
+    if !d.reasoning_started { return }
+    if d.show_reasoning {
+        if d.agent_style { stream_write("\x1b[0m") }
+        if !d.trace_newline { stream_write("\n") }
+    } else {
+        let elapsed = (std.sys.Clock.now() - d.trace_start).to_f32() / 1000000000.0
+        stream_write("\r\x1b[2K\x1b[38;2;255;160;180m▸ \x1b[38;2;161;165;179mreasoning  ${format_rate(elapsed)}s\x1b[0m\n")
+    }
+    d.reasoning_started = false
+}
+
+priv fn display_reasoning_chunk(raw: str, mut d: StreamDisplay) needs { std.sys.Stdio, std.sys.Clock } {
+    let start: u64 = 0
+    if !d.reasoning_started {
+        while start < raw.len() && (raw.byte(start) == '\n' || raw.byte(start) == '\r') { start += 1 }
+    }
+    let text = raw[start..]
+    if text.is_empty() || (!d.show_reasoning && !d.agent_style) { return }
     stream_clear_spinner(mut d)
+    let now = std.sys.Clock.now()
     if !d.reasoning_started {
         if d.text_started {
-            stream_write("\x1b[0m\n")
+            stream_write(if d.agent_style { "\x1b[0m\n" } else { "\n" })
             d.text_started = false
         }
-        stream_write("  \x1b[38;2;140;50;72m╭─ ◆ reasoning\x1b[0m\n  \x1b[2m")
+        d.trace_start = now
+        d.trace_tick = 0
         d.reasoning_started = true
+        d.trace_newline = false
+        if d.show_reasoning {
+            stream_write(if d.agent_style { "\x1b[38;2;255;160;180m▾ reasoning\x1b[0m\n" } else { "reasoning\n" })
+        }
     }
-    stream_write(gated)
+    if d.show_reasoning {
+        let rail = if d.agent_style { "\x1b[38;2;129;70;91m│ \x1b[38;2;161;165;179m" } else { "  " }
+        if d.trace_tick == 0 || d.trace_newline { stream_write(rail) }
+        let body = if text.ends_with("\n") { text[0..text.len()-1].clone() } else { text.clone() }
+        stream_write(body.replace("\n", "\n$rail"))
+        d.trace_newline = text.ends_with("\n")
+        if d.trace_newline { stream_write("\n") }
+        d.trace_tick += 1
+    } else {
+        let tick = (now - d.trace_start) / 95_000_000
+        if tick >= d.trace_tick {
+            stream_write("\r\x1b[2K\x1b[38;2;255;160;180m▸ ${step_spinner(tick)} reasoning")
+            d.trace_tick = tick + 1
+        }
+    }
     d.any_output = true
 }
 
-priv fn display_text_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdio } {
-    if text.is_empty() { return }
-    // Route inline <think>...</think> chunks to reasoning display on open-weights models.
-    if d.in_think_tag {
-        let close = try { text.find("</think>")? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
-        if close == 0xFFFF_FFFFu64 {
-            display_reasoning_chunk(text, mut d)
-            return
-        }
-        if close > 0 {
-            display_reasoning_chunk(text[0..close], mut d)
-        }
-        d.in_think_tag = false
-        let rest = text[close + 8..]
-        if !rest.is_empty() {
-            display_text_chunk(rest, mut d)
-        }
+// Hold only an incomplete control tag across SSE boundaries. Ordinary
+// comparisons, HTML and the rest of each answer stream immediately.
+pub fn partial_trace_tag(tail: str, close: str) -> bool {
+    if tail.is_empty() { return false }
+    if !close.is_empty() { return tail.len() < close.len() && close.starts_with(tail) }
+    (tail.len() < 7 && "<think>".starts_with(tail)) || (tail.len() < 10 && "<thinking>".starts_with(tail))
+}
+
+priv fn display_text_chunk(chunk: str, mut d: StreamDisplay) needs { std.sys.Stdio, std.sys.Clock } {
+    let text = d.pending_tag.clone()
+    text.push(chunk)
+    d.pending_tag = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '<' { i += 1; continue }
+        let tail = text[i..]
+        let opening = d.closing_tag.is_empty()
+        let size: u64 = if opening && tail.starts_with("<think>") { 7 }
+            else if opening && tail.starts_with("<thinking>") { 10 }
+            else if !opening && tail.starts_with(d.closing_tag) { d.closing_tag.len() }
+            else { 0 }
+        if size == 0 && !partial_trace_tag(tail, d.closing_tag) { i += 1; continue }
+        if i > start { display_segment(text[start..i], mut d) }
+        if size == 0 { d.pending_tag = tail.clone(); return }
+        d.closing_tag = if !opening { "" } else if size == 7 { "</think>" } else { "</thinking>" }
+        i += size
+        start = i
+    }
+    if start < text.len() { display_segment(text[start..], mut d) }
+}
+
+priv fn display_segment(text: str, mut d: StreamDisplay) needs { std.sys.Stdio, std.sys.Clock } {
+    if !d.closing_tag.is_empty() {
+        display_reasoning_chunk(text, mut d)
         return
     }
-    if text.contains("<think>") {
-        let open = try { text.find("<think>")? } catch { NotFound { .. } => 0xFFFF_FFFFu64 }
-        if open != 0xFFFF_FFFFu64 {
-            if open > 0 {
-                display_text_chunk(text[0..open], mut d)
-            }
-            d.in_think_tag = true
-            let rest = text[open + 7..]
-            if !rest.is_empty() {
-                display_text_chunk(rest, mut d)
-            }
-            return
-        }
-    }
     stream_clear_spinner(mut d)
-    if d.reasoning_started {
-        stream_write("\x1b[0m\n  \x1b[38;2;140;50;72m╰─\x1b[0m\n")
-        d.reasoning_started = false
-    }
+    finish_trace(mut d)
     if !d.text_started && d.agent_style {
         stream_write(agent_text_style_seq())
     }
@@ -1018,12 +1064,14 @@ priv fn display_text_chunk(text: str, mut d: StreamDisplay) needs { std.sys.Stdi
     d.any_output = true
 }
 
-priv fn finish_stream_display(mut d: StreamDisplay, final_text: str) needs { std.sys.Stdio } {
-    stream_clear_spinner(mut d)
-    if d.reasoning_started {
-        stream_write("\x1b[0m\n  \x1b[38;2;140;50;72m╰─\x1b[0m\n")
-        d.reasoning_started = false
+priv fn finish_stream_display(mut d: StreamDisplay, final_text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !d.pending_tag.is_empty() {
+        let tail = d.pending_tag.clone()
+        d.pending_tag = ""
+        display_segment(tail, mut d)
     }
+    stream_clear_spinner(mut d)
+    finish_trace(mut d)
     if d.text_started {
         if d.agent_style {
             stream_write("\x1b[0m")
@@ -1036,7 +1084,7 @@ priv fn finish_stream_display(mut d: StreamDisplay, final_text: str) needs { std
 }
 
 /// Render one SSE event's reasoning/text deltas immediately while the full body is still arriving.
-priv fn display_sse_event(data: str, is_anthropic: bool, mut d: StreamDisplay) needs { std.sys.Stdio } {
+priv fn display_sse_event(data: str, is_anthropic: bool, mut d: StreamDisplay) needs { std.sys.Stdio, std.sys.Clock } {
     let payload = data.trim()
     if payload.is_empty() || payload == "[DONE]" { return }
     let cur = std.json.Cursor.new(payload)

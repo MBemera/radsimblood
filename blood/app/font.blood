@@ -383,9 +383,9 @@ pub fn agent_font_style_names() -> Vec<str> {
     ["classic", "bold", "italic", "bolditalic"]
 }
 
-/// Sanguine agent reply text colour (blood red, readable on dark terminals).
+/// Bold crimson agent replies on dark terminals.
 pub fn agent_text_style_seq() -> str {
-    "\x1b[38;2;255;107;122m"
+    "\x1b[1;38;2;255;51;85m"
 }
 
 pub fn agent_font_style_key(index: u64) -> str {

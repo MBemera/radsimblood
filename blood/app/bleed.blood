@@ -91,6 +91,8 @@ priv fn play_bleed() -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
     let cols = size[1].parse_u64() ?? 0
     if rows < BLEED_MIN_ROWS || cols < BLEED_MIN_COLS { return false }
 
+    let assets = std.path.join(repo, "blood/assets/wraith")
+    let wraith = if wraith_ready(assets) { assets } else { "" }
     let sound = if bleed_sound_enabled(load_settings_string("boot_sound", "on")) { bleed_start_sound(std.path.join(dir, "bleed.ogg")) } else { "" }
     bleed_write("$HIDE_CURSOR\x1b7")
     let start = std.sys.Clock.now()
@@ -104,7 +106,7 @@ priv fn play_bleed() -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
         if now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
         let draw = bleed_frame_seq(std.path.join(dir, bleed_frame_name(frame)), frame, prev, cols, rows)
         if frame == BLEED_COVER_FRAME {
-            bleed_write("$SYNC_BEGIN${bleed_reveal_seq(rows)}\x1b[H$draw\x1b8$SYNC_END")
+            bleed_write("$SYNC_BEGIN${bleed_reveal_seq(rows, wraith)}\x1b[H$draw\x1b8$SYNC_END")
             revealed = true
         } else {
             bleed_write("$SYNC_BEGIN\x1b[H$draw\x1b8$SYNC_END")
@@ -113,20 +115,72 @@ priv fn play_bleed() -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
         skipped = bleed_key_pressed()
         frame = bleed_next_frame(std.sys.Clock.now() - start, frame)
     }
-    if skipped && !sound.is_empty() { let _k = run_cmd_capture("kill", [sound], "", 5) }
-    let finish = if revealed { "" } else { bleed_reveal_seq(rows) }
+    let finish = if revealed { "" } else { bleed_reveal_seq(rows, wraith) }
     let clear = if prev is .Some(p) { bleed_delete_seq(p) } else { "" }
-    bleed_write("$SYNC_BEGIN$finish$clear\x1b8$SYNC_END$SHOW_CURSOR")
+    bleed_write("$SYNC_BEGIN$finish$clear\x1b8$SYNC_END")
+    // The hood and hand stay still under the draining bleed. Start the tap
+    // only once the last full-screen image has been removed.
+    let tap_start = std.sys.Clock.now()
+    let last: u64 = 0
+    while !wraith.is_empty() && last < WRAITH_LAST {
+        let next = if skipped { WRAITH_LAST } else { wraith_next_frame(std.sys.Clock.now() - tap_start, last) }
+        let due = tap_start + next * BLEED_FRAME_NS
+        let now = std.sys.Clock.now()
+        if !skipped && now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+        let pose = wraith_pose(wraith, next)
+        let remove = bleed_delete_seq(WRAITH_OFFSET + last)
+        bleed_write("$SYNC_BEGIN\x1b[2;1H$pose$remove\x1b8$SYNC_END")
+        last = next
+        if last < WRAITH_LAST { skipped = bleed_key_pressed() }
+    }
+    if skipped && !sound.is_empty() { let _k = run_cmd_capture("kill", [sound], "", 5) }
+    bleed_write(SHOW_CURSOR)
     true
 }
 
 /// Scroll the old text into the scrollback, then print the settled banner at the
 /// top and save the cursor below it.
-priv fn bleed_reveal_seq(rows: u64) -> str {
+priv fn bleed_reveal_seq(rows: u64, wraith: str) -> str {
     let out = "\x1b8"
     for _ in 0..rows { out.push("\n") }
     out.push("\x1b[H\x1b[J\n")
-    out.push(render_settled_banner_kitty())
+    if wraith.is_empty() {
+        out.push(render_settled_banner_kitty())
+    } else {
+        out.push(wraith_pose(wraith, 0))
+        for _ in 0..8 { out.push("\n") }
+    }
     out.push("\n\x1b7")
     out
+}
+
+// Transparent banner below the full-screen bleed (z=10). Separate image
+// IDs keep the handoff atomic even on terminals that cache file transfers.
+const WRAITH_OFFSET: u64 = 100
+const WRAITH_LAST: u64 = 26
+
+priv fn wraith_ready(dir: str) -> bool needs { std.sys.Fs } {
+    for n in 0..(WRAITH_LAST + 1) {
+        let path = std.path.join(dir, bleed_frame_name(n))
+        if !(try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { return false }
+    }
+    true
+}
+
+pub fn wraith_next_frame(elapsed: u64, last: u64) -> u64 {
+    let due = elapsed / BLEED_FRAME_NS
+    if last < 8 && due >= 8 { return 8 }
+    if due >= WRAITH_LAST { return WRAITH_LAST }
+    if due > last { due } else { last + 1 }
+}
+
+pub fn wraith_pose(dir: str, frame: u64) -> str {
+    let path = std.path.join(dir, bleed_frame_name(frame))
+    let b64 = std.enc.base64_str(std.bytes.of_str(path).view_of(), std.enc.Base64.Standard)
+    // Let the terminal own the final placement so replays leave scrollback intact.
+    if frame == WRAITH_LAST {
+        return "\x1b_Ga=T,t=f,f=100,c=68,r=8,C=1,z=1,q=2;$b64\x1b\\"
+    }
+    let id = BLEED_ID_BASE + WRAITH_OFFSET + frame
+    "\x1b_Ga=T,t=f,f=100,i=$id,p=1,c=68,r=8,C=1,z=1,q=2;$b64\x1b\\"
 }

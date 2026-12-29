@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+if [[ ! -x demo || app/main.blood -nt demo ]]; then
+    export PATH="$HOME/.blood/bin:$PATH"
+    if ! command -v clang >/dev/null && [[ -x "$HOME/.blood/bin/blood-cc-lld" ]]; then
+        export BLOOD_CC="$(awk '/^exec /{print $2; exit}' "$HOME/.blood/bin/blood-cc-lld")"
+    fi
+    blood build motion_demo.main -o demo
+fi
+state=$(stty -g)
+trap 'stty "$state"; printf "\033[0m\033[?25h\033[?1049l"' EXIT
+stty -icanon -echo min 0 time 0
+printf '\033[?1049h\033[?25l\033[2J'
+read -r h w < <(stty size)
+./demo "$w" "$h"

@@ -285,3 +285,15 @@ pub fn copy_text_to_clipboard(text: str) -> Option<str> needs { std.sys.Env, std
     }
     .None
 }
+
+/// The terminal answers CSI 6n with the prompt position. The bar is one row above.
+pub fn trace_bar_row(body: str) -> Option<u64> {
+    if !body.ends_with("R") { return .None }
+    let coords = body[0..body.len()-1].clone()
+    let parts = coords.split(";")
+    if parts.len() != 2 { return .None }
+    let .Some(row) = parse_ascii_u64(parts[0]) else { return .None }
+    let .Some(col) = parse_ascii_u64(parts[1]) else { return .None }
+    if row < 2 || col == 0 { return .None }
+    .Some(row - 1)
+}

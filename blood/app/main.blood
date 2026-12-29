@@ -152,6 +152,7 @@ pub fn main() -> u8 {
 
         let tools_json = build_tools_json(cfg.provider == .Claude)
         let sess = AgentSession {
+            context_limit_tokens: model_context_limit(cfg.provider, cfg.model),
             cfg: cfg,
             cwd: cwd,
             session_id: sid,

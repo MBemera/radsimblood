@@ -1,0 +1,237 @@
+namespace motion_demo
+
+const RED: str = "\x1b[1;38;2;255;51;85m"
+const PINK: str = "\x1b[38;2;255;160;180m"
+const TEXT: str = "\x1b[38;2;237;236;241m"
+const DIM: str = "\x1b[38;2;161;165;179m"
+const LOW: str = "\x1b[38;2;80;83;98m"
+const RESET: str = "\x1b[0m"
+const NAMES: [str;5] = ["Pulse", "Sweep", "Steps", "Wave", "Spring"]
+const END: u64 = 9600
+
+fn line(x: u64, y: u64, s: str) -> str {
+    "\x1b[${y};${x}H$s$RESET"
+}
+
+fn phase(t: u64, start: u64, duration: u64) -> f32 {
+    if t <= start { return 0.0 }
+    if t >= start + duration { return 1.0 }
+    (t - start).to_f32() / duration.to_f32()
+}
+
+fn reveal(s: str, u: f32) -> str {
+    let end = (s.len().to_f32() * u).to_u64()
+    if end >= s.len() { s.clone() } else { s[0..s.floor_char_boundary(end)].clone() }
+}
+
+fn heat(level: f32) -> str {
+    let r = 127 + (128.0 * level).to_u64()
+    let g = 35 + (100.0 * level).to_u64()
+    let b = 65 + (105.0 * level).to_u64()
+    "\x1b[38;2;$r;$g;${b}m"
+}
+
+fn light(t: u64) -> f32 {
+    let u = phase(t % 1200, 0, 1200)
+    let level = motion.ease_at(motion.Ease.whip(), if u < 0.5 { 2.0 * u } else { 2.0 - 2.0 * u })
+    if level < 0.0 { 0.0 } else if level > 1.0 { 1.0 } else { level }
+}
+
+fn activity(style: u64, t: u64, title: str) -> str {
+    let tick = t / 95
+    if style == 0 {
+        let dots = ["·","∙","∘","○","◉","●"]
+        let v = light(t)
+        return "${heat(v)}${dots[(v*5.0).to_u64()]} $PINK$title"
+    }
+    if style == 1 {
+        let lit = (t / 55) % (title.len() + 9)
+        let s = ""
+        for i in 0..title.len() {
+            let c = if lit == i { TEXT } else if lit > i && lit < i+5 { PINK } else { DIM }
+            s.push("$c${title[i..i+1]}")
+        }
+        return s
+    }
+    if style == 2 {
+        let frames = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"]
+        return "$PINK${frames[tick%10]} $TEXT$title"
+    }
+    if style == 3 {
+        let wave = ["▁","▂","▄","▆","█","▆","▄","▂"]
+        let s = ""
+        for i in 0..6 {
+            s.push("${heat(light(t+i*145))}${wave[(tick+i)%8]}")
+        }
+        return "$s  $TEXT$title"
+    }
+    let frames = ["◇","◈","◆","◈"]
+    let dot = frames[(t/165)%4]
+    let k = motion.sample(motion.POP.enter, 0.0, 0.0, 1.0, (t%1250).to_f32()/1000.0)
+    let pad = if k.x < 0.45 { "   " } else if k.x < 0.9 { "  " } else { " " }
+    "$RED$dot$pad$PINK$title"
+}
+
+fn panel(style: u64, t: u64, open: bool, x: u64, y: u64) -> str {
+    let heading = if open { "TRACES ON" } else { "TRACES OFF" }
+    let s = line(x,y,"$PINK$heading")
+    let q = reveal("Run the CLI tests.", phase(t,180,850))
+    let cursor = if t < 1100 { "▏" } else { "" }
+    s.push(line(x,y+2,"$RED❯ $RESET$TEXT$q$cursor"))
+    let detail = "Checking the prompt and status bar."
+    let extra: u64 = if open { 1 } else { 0 }
+    let base = y+4+extra
+    if t >= 1150 {
+        let arrow = if open { "▾" } else { "▸" }
+        let status = if t < 3400 { activity(style,t-1150,"reasoning") } else { "${DIM}reasoning  2.2s" }
+        s.push(line(x,y+3,"$PINK$arrow $status"))
+        if open {
+            let u = phase(t,1280,1720)
+            let a = if style == 1 { motion.ease_at(motion.Ease.glide(),u) } else { u }
+            let msg = reveal(detail,a)
+            let side = if t < 3400 { heat(light(t)) } else { LOW }
+            s.push(line(x,y+4,"${side}│ $DIM$msg"))
+        }
+    }
+    if t >= 3400 {
+        if style == 2 {
+            let a = if t < 4300 { activity(style,t-3400,"prompt") } else { "$DIM✓ prompt" }
+            s.push(line(x,base,"$LOW├ $a"))
+            if t >= 4300 {
+                let b = if t < 5500 { activity(style,t-4300,"status bar") } else { "$DIM✓ status bar" }
+                s.push(line(x,base+1,"$LOW└ $b"))
+            }
+        } else {
+            let tool = if t < 5500 { activity(style,t-3400,"running tests") } else { "$DIM✓ tests complete" }
+            s.push(line(x,base,tool))
+        }
+    }
+    if t >= 5500 {
+        let a = phase(t,5500,1450)
+        let msg = "All 80 tests passed. No failures."
+        let reply = if style == 1 { reveal(msg,motion.ease_at(motion.Ease.glide(),a)) } else if style == 4 {
+            let k = motion.sample(motion.POP.enter,0.0,0.0,1.0,(t-5500).to_f32()/1000.0)
+            let pad = if k.x < 0.5 { "   " } else if k.x < 0.95 { " " } else { "" }
+            "$pad$msg"
+        } else if style == 2 {
+            if a < 0.6 { "All 80 tests passed." } else { msg.clone() }
+        } else { reveal(msg,a) }
+        let tail = if t < 6950 && style == 3 { "▎" } else { "" }
+        s.push(line(x,base+2,"$RED$reply$tail"))
+    }
+    let rate = if t >= 6950 { "  ·  24.7 tok/s" } else { "" }
+    s.push(line(x,y+9,"${DIM}deepseek-v4.1  ·  3% ctx$rate"))
+    if t >= 6950 {
+        let caret = if t%1000 < 600 { "▏" } else { "" }
+        s.push(line(x,y+10,"$RED❯ $RESET$TEXT$caret"))
+    }
+    s
+}
+
+fn render(style: u64, t: u64, w: u64, h: u64, paused: bool, auto: bool) -> str {
+    let s = "\x1b[?2026h\x1b[H\x1b[2J"
+    if w < 43 || h < 21 {
+        return "${s}Resize to 43x21\x1b[?2026l"
+    }
+    let mode = if paused { "paused" } else if auto { "auto" } else { "loop" }
+    let wide = w >= 86
+    let x: u64 = if wide { (w-84)/2+1 } else { 2 }
+    let height: u64 = if wide { 21 } else { 33 }
+    let y: u64 = if h > height { (h-height)/2+1 } else { 1 }
+    s.push(line(x,y,"${RED}RADSIM $RESET$DIM /  motion preview    $TEXT$mode"))
+    if wide {
+        let nav = ""
+        for i in 0..5 {
+            let color = if i == style { RED } else { DIM }
+            nav.push("$color${i+1}  ${NAMES[i]}$RESET     ")
+        }
+        s.push(line(x,y+2,nav))
+    } else {
+        s.push(line(x,y+2,"$RED${style+1}/5  ${NAMES[style]}"))
+    }
+    let single = !wide && h < 33
+    let right = if wide { x+44 } else { x }
+    let lower = if wide || single { y+5 } else { y+17 }
+    if wide {
+        for j in 0..11 { s.push(line(x+41,y+5+j,"${LOW}│")) }
+    }
+    if single {
+        s.push(panel(style,t,true,x,y+5))
+    } else {
+        s.push(panel(style,t,false,x,y+5))
+        s.push(panel(style,t,true,right,lower))
+    }
+    let width: u64 = if wide { 81 } else { 38 }
+    let progress = t*width/END
+    let bar = ""
+    for j in 0..width {
+        if j == 0 { bar.push(RED) }
+        if j == progress { bar.push(LOW) }
+        bar.push("─")
+    }
+    s.push(line(x,lower+12,bar))
+    s.push(line(x,lower+13,"${DIM}1–5 select   space pause   R replay"))
+    let keys = if wide { "A auto / loop   Q close     Sample activity only" } else { "A auto / loop   Q close" }
+    s.push(line(x,lower+14,"$DIM$keys"))
+    s.push("\x1b[?2026l")
+    s
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 1 }
+        let w = args[0].parse_u64() ?? 100
+        let h = args[1].parse_u64() ?? 35
+        let tty = try { std.sys.Fs.open("/dev/tty", std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return 1 }
+        defer { let _closed = try { std.sys.Fs.close(move tty)? } catch { std.sys.IoError { .. } => () } }
+        let escape: u64 = 0
+        let style: u64 = 0
+        let t: u64 = 0
+        let auto = true
+        let paused = false
+        let last = std.sys.Clock.now()
+        let buf = std.bytes.Bytes.with_capacity(1)
+        let previous = ""
+        loop {
+            let now = std.sys.Clock.now()
+            let _size = try {
+                let ws = std.sys.Tty.winsize(tty)?
+                w = ws.cols.to_u64()
+                h = ws.rows.to_u64()
+            } catch { std.sys.IoError { .. } => () }
+            if !paused { t += (now-last)/1_000_000 }
+            last = now
+            if t >= END {
+                t = 0
+                if auto { style = (style+1)%5 }
+            }
+            buf.clear()
+            let n = try { std.sys.Stdio.read_in_max(mut buf,1)? } catch { std.sys.IoError { .. } => 0 }
+            if n > 0 {
+                let b = buf.view_of()[0]
+                if b == 27 { escape = 1; continue }
+                if escape == 1 {
+                    escape = if b == '[' || b == 'O' { 2 } else { 0 }
+                    continue
+                }
+                if escape == 2 {
+                    if b >= 64 && b <= 126 { escape = 0 }
+                    continue
+                }
+                if b == 'q'  || b == 'Q' { break }
+                if b == ' ' { paused = !paused }
+                if b == 'a' || b == 'A' { auto = !auto }
+                if b == 'r' || b == 'R' { t=0; paused=false }
+                if b >= '1' && b <= '5' { style = b.to_u64()-49; t=0; auto=false; paused=false }
+            }
+            let frame = render(style,t,w,h,paused,auto)
+            if frame != previous {
+                try { std.sys.Stdio.write_out(frame)? } catch { std.sys.IoError { .. } => break }
+                previous = frame
+            }
+            std.sys.Clock.sleep(std.time.nanos(33_000_000))
+        }
+        return 0
+    }
+}

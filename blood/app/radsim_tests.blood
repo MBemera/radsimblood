@@ -1613,7 +1613,7 @@ test "persisting model selection syncs settings.json and .env while preserving k
         let cfg_dir = std.path.join(tmp.path(), ".radsim")
         std.sys.Fs.make_dir_all(cfg_dir)?
         let env_path = std.path.join(cfg_dir, ".env")
-        std.sys.write_text(env_path.clone(), "RADSIM_PROVIDER=\"openrouter\"\nRADSIM_MODEL=\"openai/gpt-6.1-sol\"\nOPENROUTER_API_KEY=\"sk-or-valid-key-1234567890abcdef\"\n")?
+        std.sys.write_text(env_path.clone(), "RADSIM_PROVIDER=\"openrouter\"\nexport RADSIM_MODEL = \"openai/gpt-6.1-sol\"\n# local settings\nRADSIM_REASONING=off\nOPENROUTER_API_KEY=\"sk-or-valid-key-1234567890abcdef\"\n")?
 
         assert persist_provider_model_selection_at(cfg_dir.clone(), .OpenRouter, "z-ai/glm-5.3-flash")
 
@@ -1633,6 +1633,9 @@ test "persisting model selection syncs settings.json and .env while preserving k
         // Switching provider persists both files and keeps the old key.
         assert persist_provider_model_selection_at(cfg_dir.clone(), .Claude, "claude-opus-4-8")
         let etxt2 = std.sys.Fs.read_text(std.path.join(cfg_dir, ".env"))?
+        assert etxt2.contains("# local settings\nRADSIM_REASONING=off")
+        assert !etxt2.contains("openai/gpt-6.1-sol")
+        assert !persist_provider_model_selection_at(cfg_dir.clone(), .Claude, "bad\nmodel")
         assert etxt2.contains("RADSIM_PROVIDER=\"claude\"")
         assert etxt2.contains("RADSIM_MODEL=\"claude-opus-4-8\"")
         assert etxt2.contains("OPENROUTER_API_KEY=\"sk-or-valid-key-1234567890abcdef\"")
@@ -1808,7 +1811,7 @@ test "custom radsim font renders badges, headers, and compact wordmark" {
     assert blk.contains("█")
     assert !blk.contains("\x1b[")
 
-    assert agent_text_style_seq() == "\x1b[38;2;255;107;122m"
+    assert agent_text_style_seq() == "\x1b[1;38;2;255;51;85m"
     assert font_family_name() == "Sanguine"
     assert parse_agent_font_style("1") is .Some(a) && a == 0
     assert parse_agent_font_style("bold") is .Some(b) && b == 1
@@ -1959,14 +1962,22 @@ test "pop task bar layout, clickable reasoning pill, SGR mouse, and syntax highl
         TodoItem { id: 1, description: "Upgrade Blood", status: "completed" },
         TodoItem { id: 2, description: "Optimize tools", status: "in_progress" },
     ]
-    let on_bar = render_pop_task_bar("deepseek/deepseek-v4.1-flash", 16000, 128000, todos, true, 120)
-    assert on_bar.rendered.contains("RADSIM")
-    assert on_bar.rendered.contains("THINK ON")
+    let on_bar = render_pop_task_bar("deepseek/deepseek-v4.1-flash", 16000, 128000, todos, true, 120, 24.7)
+    assert !on_bar.rendered.contains("RADSIM")
+    assert on_bar.rendered.contains("12% context")
+    assert on_bar.rendered.contains("24.7 tok/s")
+    assert step_spinner(0) == step_spinner(10)
+    assert step_spinner(0) != step_spinner(1)
+    assert !on_bar.rendered.contains("48;2;")
+    let narrow = render_pop_task_bar("vendor/very-long-model-that-would-wrap", 0, 128000, todos, false, 32, 24.7)
+    assert narrow.pill_end_col < 32
+    assert narrow.rendered.contains("...")
+    assert on_bar.rendered.contains("traces on")
     assert on_bar.rendered.contains("tasks 1/2")
     assert on_bar.pill_end_col > on_bar.pill_start_col
 
-    let off_bar = render_pop_task_bar("deepseek/deepseek-v4.1-flash", 16000, 128000, todos, false, 120)
-    assert off_bar.rendered.contains("THINK OFF")
+    let off_bar = render_pop_task_bar("deepseek/deepseek-v4.1-flash", 16000, 128000, todos, false, 120, 24.7)
+    assert off_bar.rendered.contains("traces off")
 
     let ev_opt = parse_sgr_mouse_body("<0;72;24M")
     assert ev_opt is .Some(ev) && ev.pressed && ev.button == 0 && ev.col == 72 && ev.row == 24
@@ -2197,4 +2208,57 @@ test "find_symbol locates declarations across files and ignores non-declarations
         assert !res.output.contains("L1: // call")
         assert is_readonly_parallel_tool("find_symbol")
     }
+}
+
+test "OpenRouter cards preserve exact IDs, strip paste artifacts and reject unrelated links" {
+    assert openrouter_card_id("https://openrouter.ai/deepseek/example:free/api?ref=x#top") is .Some(a) && a == "deepseek/example:free"
+    assert openrouter_card_id("\x1bvdeepseek/example") is .Some(b) && b == "deepseek/example"
+    assert openrouter_card_id("{\"id\":\"~vendor/model-latest\",\"name\":\"Example\"}") is .Some(c) && c == "~vendor/model-latest"
+    assert openrouter_card_id("openrouter.ai/org/model/") is .Some(d) && d == "org/model"
+    assert openrouter_card_id("https://openrouter.ai.evil.org/x/y") is .None
+    assert openrouter_card_id("https://openrouter.ai/models") is .None
+    assert openrouter_card_id("org/") is .None
+    assert openrouter_card_id("org/bad id") is .None
+    assert openrouter_card_id("org/model\x1b[0m") is .None
+}
+
+test "Wraith tap stays below the bleed and leaves the cursor in place" {
+    assert wraith_pose("/tmp", 0).contains("i=7400,p=1,c=68,r=8,C=1,z=1")
+    assert !wraith_pose("/tmp", 26).contains("i=")
+    assert wraith_next_frame(600_000_000, 4) == 8
+    assert wraith_next_frame(600_000_000, 8) == 18
+    assert wraith_next_frame(900_000_000, 20) == 26
+}
+
+test "Steps holds partial reasoning delimiters but releases ordinary text" {
+    assert partial_trace_tag("<thi", "")
+    assert partial_trace_tag("<thinking", "")
+    assert partial_trace_tag("</th", "</think>")
+    assert !partial_trace_tag("<think>", "")
+    assert !partial_trace_tag("<div>", "")
+    assert !partial_trace_tag("<thing", "")
+    assert !partial_trace_tag("</think>", "</think>")
+}
+
+test "Steps keeps the trace toggle readable and inside a single row" {
+    let high = render_pop_task_bar("model", 95, 100, [], false, 80, 42.0)
+    assert high.rendered.contains("\x1b[38;2;161;165;179mtraces off")
+    for width in 1..40 {
+        let bar = render_pop_task_bar("model", 95, 100, [], false, width, 42.0)
+        assert bar.pill_end_col < width
+    }
+    assert trace_bar_row("21;3R") is .Some(row) && row == 20
+    assert trace_bar_row("1;1R") is .None
+    assert trace_bar_row("<0;3;4M") is .None
+}
+
+test "OpenRouter browser URLs preserve IDs and context sizes" {
+    assert openrouter_card_id("HTTPS://OpenRouter.AI/Team/Model%3Afree/api/?tab=info") is .Some(a) && a == "Team/Model:free"
+    assert openrouter_card_id("www.openrouter.ai/org/model") is .Some(b) && b == "org/model"
+    assert openrouter_card_id("\x1bv{\"id\":\"org/model\"}") is .Some(c) && c == "org/model"
+    assert openrouter_card_id("~/~") is .None
+    assert openrouter_card_id("org/~model") is .None
+    let entries = parse_openrouter_models_json("{\"data\":[{\"id\":\"org/model\",\"context_length\":64000}]}")
+    let cached = decode_openrouter_models_json(encode_openrouter_models_json(entries))
+    assert cached.len() == 1 && cached[0].context_length == 64000
 }
